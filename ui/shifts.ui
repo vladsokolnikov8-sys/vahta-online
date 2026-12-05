@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>ShiftsPage</class>
+ <widget class="QWidget" name="ShiftsPage">
+  <property name="geometry"><rect><x>0</x><y>0</y><width>580</width><height>658</height></rect></property>
+  <property name="styleSheet"><string notr="true">
+
+QWidget{background:#F0F0F0;font-family:Arial;font-size:11px;color:#111;}
+QLabel#pageTitle{font-size:13px;font-weight:600;color:#111;}
+QFrame[class="card"]{background:#FFF;border:1px solid #DDD;border-radius:8px;}
+QPushButton[class="dark"]{
+  background:#222;color:#FFF;border:none;border-radius:6px;font-weight:600;padding:6px 12px;
+}
+QPushButton[class="dark"]:hover{background:#444;}
+QPushButton[class="link"]{border:none;color:#111;background:transparent;text-align:left;}
+QListWidget{background:#FFF;border:1px solid #DDD;border-radius:8px;font-size:11px;}
+QListWidget::item{padding:8px;border-bottom:1px solid #EEE;}
+QListWidget::item:selected{background:#E8E8E8;color:#111;}
+QLineEdit{background:#FAFAFA;border:1px solid #AAA;border-radius:4px;padding:4px 6px;color:#111;}
+QLabel[class="lbl11"]{font-size:11px;color:#333;background:transparent;border:none;}
+QLabel[class="lbl12"]{font-size:12px;color:#111;background:transparent;border:none;}
+QLabel[class="lbl13"]{font-size:13px;font-weight:600;color:#111;background:transparent;border:none;}
+QLabel[class="lbl14"]{font-size:14px;font-weight:600;color:#111;background:transparent;border:none;}
+QLabel[class="lbl15"]{font-size:15px;font-weight:600;color:#111;background:transparent;border:none;}
+QLabel[class="lbl22"]{font-size:22px;font-weight:600;color:#111;background:transparent;border:none;}
+QLabel[class="chip"]{background:#F0F0F0;color:#333;border:1px solid #CCC;border-radius:10px;padding:3px 8px;font-size:10px;}
+QLabel[class="chip"]Active{background:#222;color:#FFF;border-radius:10px;padding:3px 8px;font-size:10px;}
+QLabel[class="status"]{background:#E0E0E0;border-radius:8px;font-size:10px;padding:2px;color:#111;}
+QLabel[class="status"]Out{background:#F0F0F0;border:1px solid #CCC;border-radius:8px;font-size:10px;padding:2px;color:#111;}
+QFrame[class="hline"]{background:#EEE;border:none;max-height:1px;min-height:1px;}
+QFrame[class="note"]{background:#F5F5F5;border:1px solid #CCC;border-radius:6px;}
+QFrame[class="boxSoft"]{background:#F5F5F5;border:1px solid #CCC;border-radius:5px;}
+QFrame[class="boxMuted"]{background:#F0F0F0;border:1px solid #DDD;border-radius:5px;}
+QLabel[class="avatar"]{background:#CCC;border-radius:22px;}
+QLabel[class="avatar"]Sm{background:#CCC;border-radius:13px;}
+QLabel[class="avatar"]Lg{background:#CCC;border-radius:32px;}
+
+  </string></property>
+  <layout class="QVBoxLayout" name="layout">
+   <property name="leftMargin"><number>10</number></property>
+   <property name="rightMargin"><number>10</number></property>
+   <property name="topMargin"><number>8</number></property>
+   <property name="bottomMargin"><number>8</number></property>
+   <property name="spacing"><number>6</number></property>
+   <item>
+    <widget class="QLabel" name="pageTitle">
+     <property name="text"><string>Смены</string></property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QListWidget" name="listMain"/>
+   </item>
+   <item>
+    <widget class="QPushButton" name="btnAction">
+     <property name="text"><string>Действие</string></property>
+     <property name="minimumHeight"><number>32</number></property>
+     <property name="styleSheet"><string>background:#222;color:#FFF;border:none;border-radius:6px;font-weight:600;</string></property>
+    </widget>
+   </item>
+  </layout>
+ </widget>
+ <resources/>
+ <connections/>
+</ui>
