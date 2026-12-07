@@ -42,6 +42,9 @@ from transport_api import (
     TRANSPORT_BUS, TRANSPORT_PLANE, TRANSPORT_TRAIN, clear_transport_cache,
     format_option_label, get_popular_routes, is_yandex_enabled, search_transport,
 )
+from weather_api import (
+    clear_weather_cache, format_weather_label, get_weather, is_openweather_enabled,
+)
 
 
 def _cls(w, name):
@@ -775,6 +778,20 @@ class AppShell(QWidget):
             c = card(); cl = QVBoxLayout(c); cl.setContentsMargins(12, 10, 12, 10)
             cl.addWidget(lb(title, 11)); cl.addWidget(lb(str(st.get(key, 0)), 22, True)); row.addWidget(c)
         lay.addLayout(row)
+        # Погода по основным локациям
+        weather_box = card()
+        wl = QVBoxLayout(weather_box)
+        wl.setContentsMargins(12, 10, 12, 10)
+        src = "OpenWeather" if is_openweather_enabled() else "мок"
+        wl.addWidget(lb(f"Погода на локациях ({src})", 13, True))
+        for city in ("Ноябрьск", "Сургут", "Новый Уренгой", "Тюмень"):
+            w = get_weather(city)
+            line = QHBoxLayout()
+            line.addWidget(lb(city, 12, True))
+            line.addWidget(lb(format_weather_label(w), 12))
+            line.addStretch()
+            wl.addLayout(line)
+        lay.addWidget(weather_box)
         box = card(); bl = QVBoxLayout(box); bl.setContentsMargins(12, 10, 12, 10)
         bl.addWidget(lb("Последние смены", 13, True))
         vah_id = None if self.user.is_admin else resolve_vahrovik_id(self.user)
@@ -796,9 +813,11 @@ class AppShell(QWidget):
         return p
 
     def _clear_cache(self):
-        n = clear_transport_cache()
-        write_audit(self.user.id, "clear_cache", "api_cache", None, new_value={"deleted": n})
-        QMessageBox.information(self, "Кеш", f"Удалено записей кеша: {n}")
+        n1 = clear_transport_cache()
+        n2 = clear_weather_cache()
+        n = n1 + n2
+        write_audit(self.user.id, "clear_cache", "api_cache", None, new_value={"transport": n1, "weather": n2})
+        QMessageBox.information(self, "Кеш", f"Удалено записей кеша: транспорт {n1}, погода {n2}")
 
     def _shifts(self):
         p = QWidget(); ui = Ui_ShiftsPage(); ui.setupUi(p)
