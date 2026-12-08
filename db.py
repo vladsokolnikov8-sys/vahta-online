@@ -1,1843 +1,1338 @@
-#!/usr/bin/env python3
-"""Вахта Онлайн — настольное приложение (PySide6 + MySQL)."""
+"""
+Подключение к БД vahta-online, настройки, аутентификация и выборки.
+"""
 from __future__ import annotations
 
-import csv
-import sys
-from datetime import datetime
-from typing import Optional
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import Any, Iterator, Optional
+import json
+import secrets
 
-from PySide6.QtCore import QDate, Qt, QTimer, QSettings, QSize
-from PySide6.QtGui import QKeySequence, QShortcut, QIcon, QPixmap
-from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDateEdit, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QMessageBox, QPushButton, QStackedWidget, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget, QSystemTrayIcon, QMenu,
-)
+import bcrypt
+import pyotp
+import pymysql
+from pymysql.cursors import DictCursor
+
+import logging
+from logging.handlers import RotatingFileHandler
 from pathlib import Path as _Path
 
-from generated.ui_login import Ui_LoginWindow
-from generated.ui_shell import Ui_AppShell
-from generated.ui_dashboard import Ui_DashboardPage
-from generated.ui_shifts import Ui_ShiftsPage
-from generated.ui_shift_detail import Ui_ShiftDetailPage
-from generated.ui_workers import Ui_WorkersPage
-from generated.ui_tickets import Ui_TicketsPage
-from generated.ui_med_checks import Ui_MedChecksPage
-from generated.ui_notifications import Ui_NotificationsPage
-from generated.ui_schedules import Ui_SchedulesPage
-from generated.ui_profile import Ui_ProfilePage
+_LOG_DIR = _Path(__file__).resolve().parent / "logs"
+_LOG_DIR.mkdir(exist_ok=True)
+_logger = logging.getLogger("vahta")
+if not _logger.handlers:
+    _logger.setLevel(logging.INFO)
+    _fh = RotatingFileHandler(
+        _LOG_DIR / "app.log", maxBytes=2_000_000, backupCount=5, encoding="utf-8"
+    )
+    _fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    _logger.addHandler(_fh)
 
-from db import (
-    AuthUser, authenticate, check_connection, create_med_check, create_schedule,
-    create_shift, create_ticket, create_vahrovik, export_audit_rows, fetch_audit_log,
-    fetch_dashboard_stats, fetch_deleted_vahroviki, fetch_locations, fetch_med_checks,
-    fetch_med_for_vahrovik, fetch_med_stats, fetch_notifications, fetch_recent_shifts,
-    fetch_schedules, fetch_shift_by_id, fetch_shifts_filtered, fetch_tickets,
-    fetch_tickets_for_shift, fetch_users, fetch_vahroviki, fetch_vahroviki_filtered,
-    fetch_vahroviki_simple, import_vahroviki_csv, import_vahroviki_rows,
-    reset_user_password, resolve_vahrovik_id, restore_vahrovik, set_user_blocked,
-    soft_delete_vahrovik, update_shift_status, update_vahrovik, write_audit, app_log,
-    generate_totp_secret, verify_totp, get_totp_uri, enable_user_totp,
-    disable_user_totp, fetch_user_totp,
-)
-from transport_api import (
-    TRANSPORT_BUS, TRANSPORT_PLANE, TRANSPORT_TRAIN, clear_transport_cache,
-    format_option_label, get_popular_routes, is_yandex_enabled, search_transport,
-)
-from weather_api import (
-    clear_weather_cache, format_weather_label, get_weather, is_openweather_enabled,
-)
+
+def app_log(level: str, message: str, **extra) -> None:
+    """Запись в logs/app.log с ротацией."""
+    msg = message if not extra else f"{message} | {extra}"
+    getattr(_logger, level.lower(), _logger.info)(msg)
+
+
+# --- Настройки MySQL (при необходимости измените) ---
+DB_HOST = "127.0.0.1"
+DB_PORT = 8889
+DB_USER = "root"
+DB_PASSWORD = "root"  # замените на свой пароль
+DB_NAME = "vahta-online"
+DB_CHARSET = "utf8mb4"
+DB_CONNECT_TIMEOUT = 5
+
+
+@dataclass
+class AuthUser:
+    id: int
+    login: str
+    email: Optional[str]
+    full_name: str
+    role_id: int
+    role_code: str
+    role_name: str
+    totp_enabled: bool
+    is_blocked: bool
+    totp_secret: Optional[str] = None
+
+    @property
+    def is_admin(self) -> bool:
+        return self.role_code == "admin"
+
+
+def get_connection(autocommit: bool = True) -> pymysql.Connection:
+    """Создать новое соединение с MySQL."""
+    return pymysql.connect(
+        host=DB_HOST,
+        port=DB_PORT,
+        user=DB_USER,
+        password=DB_PASSWORD,
+        database=DB_NAME,
+        charset=DB_CHARSET,
+        cursorclass=DictCursor,
+        connect_timeout=DB_CONNECT_TIMEOUT,
+        autocommit=autocommit,
+    )
+
+
+@contextmanager
+def db_cursor() -> Iterator[Any]:
+    """Контекстный менеджер: соединение + курсор."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            yield cur
+    finally:
+        conn.close()
+
+
+def check_connection() -> tuple[bool, str]:
+    """Проверить доступность БД. Возвращает (ok, сообщение)."""
+    try:
+        with db_cursor() as cur:
+            cur.execute("SELECT 1 AS ok")
+            cur.fetchone()
+        return True, "OK"
+    except Exception as e:
+        return False, str(e)
+
+
+def authenticate(login: str, password: str) -> Optional[AuthUser]:
+    """
+    Проверка логина/пароля.
+    Возвращает AuthUser или None при ошибке/неверных данных.
+    """
+    login = (login or "").strip()
+    if not login or not password:
+        return None
+
+    sql = """
+        SELECT
+            u.id, u.login, u.email, u.password_hash, u.full_name,
+            u.role_id, u.totp_enabled, u.is_blocked, u.totp_secret,
+            r.code AS role_code, r.name AS role_name
+        FROM users u
+        JOIN roles r ON r.id = u.role_id
+        WHERE u.login = %s
+        LIMIT 1
+    """
+    try:
+        with db_cursor() as cur:
+            cur.execute(sql, (login,))
+            row = cur.fetchone()
+    except Exception:
+        return None
+
+    if not row:
+        return None
+    if row.get("is_blocked"):
+        return None
+
+    stored = row["password_hash"]
+    if isinstance(stored, str):
+        stored_b = stored.encode("utf-8")
+    else:
+        stored_b = stored
+
+    try:
+        if not bcrypt.checkpw(password.encode("utf-8"), stored_b):
+            _bump_failed(row["id"])
+            return None
+    except Exception:
+        return None
+
+    _reset_failed_and_login(row["id"])
+
+    return AuthUser(
+        id=int(row["id"]),
+        login=row["login"],
+        email=row.get("email"),
+        full_name=row["full_name"],
+        role_id=int(row["role_id"]),
+        role_code=row["role_code"],
+        role_name=row["role_name"],
+        totp_enabled=bool(row.get("totp_enabled")),
+        is_blocked=bool(row.get("is_blocked")),
+        totp_secret=row.get("totp_secret"),
+    )
+
+
+def _bump_failed(user_id: int) -> None:
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                "UPDATE users SET failed_attempts = failed_attempts + 1 WHERE id = %s",
+                (user_id,),
+            )
+    except Exception:
+        pass
+
+
+def _reset_failed_and_login(user_id: int) -> None:
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                """
+                UPDATE users
+                SET failed_attempts = 0, last_login_at = NOW()
+                WHERE id = %s
+                """,
+                (user_id,),
+            )
+    except Exception:
+        pass
+
+
+def fetch_dashboard_stats() -> dict:
+    """Агрегаты для дашборда администратора."""
+    stats = {
+        "active_shifts": 0,
+        "on_shift": 0,
+        "tickets_today": 0,
+        "med_expiring": 0,
+    }
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS c FROM shifts WHERE status IN ('new','in_progress')"
+            )
+            stats["active_shifts"] = int(cur.fetchone()["c"])
+
+            cur.execute(
+                "SELECT COUNT(*) AS c FROM shifts WHERE status = 'in_progress'"
+            )
+            stats["on_shift"] = int(cur.fetchone()["c"])
+
+            cur.execute(
+                """
+                SELECT COUNT(*) AS c FROM tickets
+                WHERE DATE(depart_at) = CURDATE()
+                """
+            )
+            stats["tickets_today"] = int(cur.fetchone()["c"])
+
+            cur.execute(
+                """
+                SELECT COUNT(*) AS c FROM med_checks
+                WHERE valid_until BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 14 DAY)
+                  AND result = 'fit'
+                """
+            )
+            stats["med_expiring"] = int(cur.fetchone()["c"])
+    except Exception:
+        pass
+    return stats
 
 
 # ---------------------------------------------------------------------------
-# Локализация RU / EN
+# Выборки для экранов
 # ---------------------------------------------------------------------------
-_LANG = "ru"  # текущий язык интерфейса
 
-_I18N = {
-    "ru": {
-        "app_title": "Вахта Онлайн",
-        "login": "Вход",
-        "logout": "Выход",
-        "dashboard": "Дашборд",
-        "shifts": "Смены",
-        "workers": "Вахтовики",
-        "tickets": "Билеты",
-        "med": "Медосмотры",
-        "schedules": "Графики",
-        "users": "Пользователи",
-        "profile": "Профиль",
-        "notifications": "Уведомления",
-                "report": "Отчёт",
-        "lang": "EN",
-        "search": "Поиск…",
-        "save": "Сохранить",
-        "cancel": "Отмена",
-        "ok": "ОК",
-        "error": "Ошибка",
-        "success": "Успешно",
-        "import": "Импорт",
-        "export": "Экспорт",
-        "clear_cache": "Очистить кеш API",
-        "admin": "Администратор",
-        "user": "Пользователь",
-        "login_hint": "Введите логин и пароль.",
-        "db_error": "Нет подключения к MySQL.",
-        "bad_creds": "Неверный логин или пароль, либо аккаунт заблокирован.",
-        "forgot": "Обратитесь к администратору для сброса пароля.\nАдмин может сбросить пароль в разделе «Пользователи».",
-                        "window_restored": "Размер и позиция окна восстановлены",
-        "totp_title": "Двухфакторная аутентификация",
-        "totp_prompt": "Введите 6-значный код из Google Authenticator",
-        "totp_invalid": "Неверный код 2FA",
-        "totp_enable": "Включить 2FA (Google Authenticator)",
-        "totp_disable": "Отключить 2FA",
-        "totp_secret_label": "Секретный ключ (16 символов)",
-        "totp_setup_hint": "Добавьте ключ вручную в Google Authenticator или отсканируйте URI.",
-        "totp_confirm": "Подтвердите код из приложения",
-        "totp_enabled_ok": "2FA успешно включена",
-        "totp_disabled_ok": "2FA отключена",
-        "security": "Безопасность",
-    },
-    "en": {
-        "app_title": "Shift Online",
-        "login": "Sign in",
-        "logout": "Log out",
-        "dashboard": "Dashboard",
-        "shifts": "Shifts",
-        "workers": "Workers",
-        "tickets": "Tickets",
-        "med": "Medical checks",
-        "schedules": "Schedules",
-        "users": "Users",
-        "profile": "Profile",
-        "notifications": "Notifications",
-                "report": "Report",
-        "lang": "RU",
-        "search": "Search…",
-        "save": "Save",
-        "cancel": "Cancel",
-        "ok": "OK",
-        "error": "Error",
-        "success": "Success",
-        "import": "Import",
-        "export": "Export",
-        "clear_cache": "Clear API cache",
-        "admin": "Administrator",
-        "user": "User",
-        "login_hint": "Enter login and password.",
-        "db_error": "No MySQL connection.",
-        "bad_creds": "Wrong login or password, or account is blocked.",
-        "forgot": "Contact the administrator to reset the password.\nAdmin can reset it in the Users section.",
-                        "window_restored": "Window size and position restored",
-        "totp_title": "Two-factor authentication",
-        "totp_prompt": "Enter the 6-digit code from Google Authenticator",
-        "totp_invalid": "Invalid 2FA code",
-        "totp_enable": "Enable 2FA (Google Authenticator)",
-        "totp_disable": "Disable 2FA",
-        "totp_secret_label": "Secret key (16 characters)",
-        "totp_setup_hint": "Add the key manually in Google Authenticator or use the URI.",
-        "totp_confirm": "Confirm the code from the app",
-        "totp_enabled_ok": "2FA enabled successfully",
-        "totp_disabled_ok": "2FA disabled",
-        "security": "Security",
-    },
+STATUS_SHIFT_RU = {
+    "new": "Новая",
+    "in_progress": "В работе",
+    "done": "Заверш.",
+    "cancelled": "Отмена",
+}
+STATUS_TICKET_RU = {
+    "booked": "Бронь",
+    "paid": "Оплачен",
+    "used": "Использован",
+    "cancelled": "Отмена",
+}
+STATUS_MED_RU = {
+    "fit": "Годен",
+    "unfit": "Не годен",
+    "pending": "Ожидает",
+}
+STATUS_VAH_RU = {
+    "active": "Активен",
+    "vacation": "Отпуск",
+    "fired": "Уволен",
 }
 
 
-def tr(key: str) -> str:
-    """Перевод ключа на текущий язык."""
-    return _I18N.get(_LANG, _I18N["ru"]).get(key, key)
+def _fmt_date(d) -> str:
+    if d is None:
+        return "—"
+    if isinstance(d, datetime):
+        return d.strftime("%d.%m.%Y")
+    if isinstance(d, date):
+        return d.strftime("%d.%m.%Y")
+    return str(d)
 
 
-def set_lang(code: str) -> None:
-    global _LANG
-    if code in _I18N:
-        _LANG = code
+def _fmt_period(start, end) -> str:
+    return f"{_fmt_date(start)}–{_fmt_date(end)}"
 
 
-def toggle_lang() -> str:
-    set_lang("en" if _LANG == "ru" else "ru")
-    return _LANG
-
-
-def app_icon_path() -> str:
-    """Путь к иконке приложения (рядом с main.py или в assets/)."""
-    here = _Path(__file__).resolve().parent
-    for p in (
-        here / "assets" / "app_icon.png",
-        here / "app_icon.png",
-        here / "generated" / "app_icon.png",
-    ):
-        if p.is_file():
-            return str(p)
-    return ""
-
-
-def _cls(w, name):
-    w.setProperty("class", name)
-    w.style().unpolish(w)
-    w.style().polish(w)
-    return w
-
-
-def lb(text, size=12, bold=False, color=None, align=Qt.AlignLeft):
-    w = QLabel(str(text))
-    cls = {11: "lbl11", 12: "lbl12", 13: "lbl13", 14: "lbl14", 15: "lbl15", 22: "lbl22"}.get(size, "lbl12")
-    if bold and size not in (13, 14, 15, 22):
-        cls = "lbl13"
-    _cls(w, cls)
-    w.setAlignment(align)
-    w.setWordWrap(True)
-    return w
-
-
-def btn_dark(text, h=34):
-    b = QPushButton(text)
-    b.setFixedHeight(h)
-    b.setCursor(Qt.PointingHandCursor)
-    return _cls(b, "dark")
-
-
-def chip(text, active=False):
-    w = QLabel(text)
-    return _cls(w, "chipActive" if active else "chip")
-
-
-def card():
-    f = QFrame()
-    return _cls(f, "card")
-
-
-def hline():
-    f = QFrame()
-    f.setFixedHeight(1)
-    return _cls(f, "hline")
-
-
-def toast(parent, title: str, text: str, ms: int = 3500):
-    """Всплывающее уведомление с автозакрытием (toast-стиль)."""
-    box = QMessageBox(parent)
-    box.setWindowTitle(title or tr("success"))
-    box.setText(text)
-    box.setIcon(QMessageBox.Information)
-    box.setStandardButtons(QMessageBox.Ok)
-    QTimer.singleShot(ms, box.accept)
-    box.show()
-    return box
-
-
-class LoginPage(QWidget):
-    def __init__(self, on_ok):
-        super().__init__()
-        self.ui = Ui_LoginWindow()
-        self.ui.setupUi(self)
-        self.on_ok = on_ok
-        self.ui.btnLogin.clicked.connect(self._go)
-        self.ui.btnForgot.clicked.connect(
-            lambda: QMessageBox.information(
-                self, "Восстановление",
-                "Обратитесь к администратору для сброса пароля.\n"
-                "Админ может сбросить пароль в разделе «Пользователи».",
+def resolve_vahrovik_id(user: AuthUser) -> Optional[int]:
+    """Связать пользователя с вахтовиком по ФИО или email (для личного кабинета)."""
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                """
+                SELECT id FROM vahroviki
+                WHERE deleted_at IS NULL
+                  AND (full_name = %s OR email = %s)
+                LIMIT 1
+                """,
+                (user.full_name, user.email or ""),
             )
-        )
-        self.ui.editPassword.returnPressed.connect(self._go)
-        self.ui.editLogin.returnPressed.connect(self._go)
-        QShortcut(QKeySequence("Ctrl+Return"), self, self._go)
+            row = cur.fetchone()
+            return int(row["id"]) if row else None
+    except Exception:
+        return None
 
-    def _go(self):
-        login = self.ui.editLogin.text().strip()
-        password = self.ui.editPassword.text()
-        if not login or not password:
-            QMessageBox.warning(self, "Ошибка", tr("login_hint"))
-            return
-        ok, msg = check_connection()
-        if not ok:
-            QMessageBox.critical(
-                self, "База данных",
-                f"{tr('db_error')}\n\n{msg}\n\n"
-                "Проверьте настройки в db.py (хост, порт, пароль) и что сервер запущен.",
+
+def fetch_recent_shifts(limit: int = 10, vahrovik_id: Optional[int] = None) -> list[dict]:
+    """Список смен с ФИО и локацией."""
+    sql = """
+        SELECT s.id, s.vahrovik_id, v.full_name, l.name AS location,
+               s.start_date, s.end_date, s.status,
+               sch.name AS schedule_name
+        FROM shifts s
+        JOIN vahroviki v ON v.id = s.vahrovik_id
+        JOIN locations l ON l.id = s.location_id
+        LEFT JOIN shift_schedule ss ON ss.shift_id = s.id
+        LEFT JOIN schedules sch ON sch.id = ss.schedule_id
+        WHERE 1=1
+    """
+    params: list[Any] = []
+    if vahrovik_id is not None:
+        sql += " AND s.vahrovik_id = %s"
+        params.append(vahrovik_id)
+    sql += " ORDER BY s.start_date DESC LIMIT %s"
+    params.append(limit)
+    try:
+        with db_cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall() or []
+        out = []
+        for r in rows:
+            out.append(
+                {
+                    "id": r["id"],
+                    "vahrovik_id": r["vahrovik_id"],
+                    "full_name": r["full_name"],
+                    "location": r["location"],
+                    "start_date": r["start_date"],
+                    "end_date": r["end_date"],
+                    "period": _fmt_period(r["start_date"], r["end_date"]),
+                    "status": r["status"],
+                    "status_ru": STATUS_SHIFT_RU.get(r["status"], r["status"]),
+                    "schedule_name": r.get("schedule_name") or "—",
+                    "is_new": r["status"] == "new",
+                }
             )
-            return
-        user = authenticate(login, password)
-        if user is None:
-            write_audit(None, "login_failed", "users", None, new_value={"login": login})
-            QMessageBox.warning(self, "Ошибка", tr("bad_creds"))
-            return
-        # 2FA: если включена — запросить код Google Authenticator
-        if user.totp_enabled:
-            if not user.totp_secret:
-                QMessageBox.warning(
-                    self, tr("totp_title"),
-                    "2FA включена, но секрет отсутствует. Обратитесь к администратору.",
-                )
-                return
-            code = self._ask_totp_code()
-            if code is None:
-                return  # отмена
-            if not verify_totp(user.totp_secret, code):
-                write_audit(user.id, "login_2fa_failed", "users", user.id)
-                QMessageBox.warning(self, tr("totp_title"), tr("totp_invalid"))
-                return
-        write_audit(user.id, "login", "users", user.id, new_value={"login": user.login, "2fa": user.totp_enabled})
-        app_log("info", "login", login=user.login, totp=user.totp_enabled)
-        self.on_ok(user)
+        return out
+    except Exception:
+        return []
 
-    def _ask_totp_code(self) -> Optional[str]:
-        """Диалог ввода 6-значного кода Google Authenticator."""
-        dlg = QDialog(self)
-        dlg.setWindowTitle(tr("totp_title"))
-        dlg.setMinimumWidth(320)
-        form = QFormLayout(dlg)
-        form.addRow(QLabel(tr("totp_prompt")))
-        edit = QLineEdit()
-        edit.setMaxLength(6)
-        edit.setPlaceholderText("000000")
-        edit.setEchoMode(QLineEdit.Password)
-        form.addRow("Код:", edit)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Ok).setText(tr("ok"))
-        buttons.button(QDialogButtonBox.Cancel).setText(tr("cancel"))
-        form.addRow(buttons)
-        buttons.accepted.connect(dlg.accept)
-        buttons.rejected.connect(dlg.reject)
-        edit.returnPressed.connect(dlg.accept)
-        if dlg.exec() != QDialog.Accepted:
+
+def fetch_shift_by_id(shift_id: int) -> Optional[dict]:
+    """Детали одной смены."""
+    sql = """
+        SELECT s.id, s.vahrovik_id, v.full_name, l.name AS location,
+               s.start_date, s.end_date, s.status,
+               sch.name AS schedule_name, sch.days_on, sch.days_off
+        FROM shifts s
+        JOIN vahroviki v ON v.id = s.vahrovik_id
+        JOIN locations l ON l.id = s.location_id
+        LEFT JOIN shift_schedule ss ON ss.shift_id = s.id
+        LEFT JOIN schedules sch ON sch.id = ss.schedule_id
+        WHERE s.id = %s
+        LIMIT 1
+    """
+    try:
+        with db_cursor() as cur:
+            cur.execute(sql, (shift_id,))
+            r = cur.fetchone()
+        if not r:
             return None
-        return edit.text().strip()
-
-
-class AppShell(QWidget):
-    ADMIN_ONLY = ("workers", "schedules", "users")
-
-    def __init__(self, on_logout, user: AuthUser):
-        super().__init__()
-        self.on_logout = on_logout
-        self.user = user
-        self.ui = Ui_AppShell()
-        self.ui.setupUi(self)
-        self.ui.userLabel.setText(user.full_name)
-        self.ui.btnReport.clicked.connect(self.export_report)
-
-        # Кнопка смены языка RU/EN
-        self.btn_lang = QPushButton(tr("lang"))
-        self.btn_lang.setFixedHeight(28)
-        self.btn_lang.setCursor(Qt.PointingHandCursor)
-        self.btn_lang.setToolTip("Switch language / Сменить язык")
-        self.btn_lang.clicked.connect(self._toggle_language)
-        # вставляем рядом с отчётом, если есть layout шапки
-        try:
-            header = self.ui.btnReport.parent().layout()
-            if header is not None:
-                header.addWidget(self.btn_lang)
-            else:
-                self.ui.btnReport.parent().layout()  # no-op
-        except Exception:
-            pass
-
-        self.nav = {
-            "dashboard": self.ui.btnDashboard,
-            "shifts": self.ui.btnShifts,
-            "workers": self.ui.btnWorkers,
-            "tickets": self.ui.btnTickets,
-            "med": self.ui.btnMed,
-            "notifications": self.ui.btnNotifications,
-            "schedules": self.ui.btnSchedules,
-            "profile": self.ui.btnProfile,
+        return {
+            "id": r["id"],
+            "vahrovik_id": r["vahrovik_id"],
+            "full_name": r["full_name"],
+            "location": r["location"],
+            "start_date": r["start_date"],
+            "end_date": r["end_date"],
+            "period": f"{_fmt_date(r['start_date'])} — {_fmt_date(r['end_date'])}",
+            "status": r["status"],
+            "status_ru": STATUS_SHIFT_RU.get(r["status"], r["status"]),
+            "schedule_name": r.get("schedule_name") or "—",
+            "days_on": r.get("days_on"),
+            "days_off": r.get("days_off"),
         }
-        for key, btn in self.nav.items():
-            btn.clicked.connect(lambda checked=False, k=key: self.go(k))
-
-        if not user.is_admin:
-            for key in self.ADMIN_ONLY:
-                if key in self.nav:
-                    self.nav[key].setVisible(False)
-
-        QShortcut(QKeySequence("Ctrl+F"), self, self._focus_search)
-        QShortcut(QKeySequence("Ctrl+S"), self, self._quick_save_hint)
-        QShortcut(QKeySequence("F5"), self, self._refresh_current)
-
-        self._search_edit: Optional[QLineEdit] = None
-        self._current_shift_id: Optional[int] = None
-        self._filter_shift_status = ""
-        self._filter_worker_status = ""
-        self._filter_worker_search = ""
-        self._filter_include_deleted = False
-
-        self.pages = {}
-        self._build()
-        self.go("dashboard")
-
-    def _focus_search(self):
-        if self._search_edit is not None:
-            self._search_edit.setFocus()
-            self._search_edit.selectAll()
-        else:
-            toast(self, "Поиск", "Поле поиска не на этой странице")
-
-    def _quick_save_hint(self):
-        toast(self, "Сохранение", "Сохранение доступно в открытом диалоге (Ctrl+S)")
-
-    def _refresh_current(self):
-        name = None
-        for k, w in self.pages.items():
-            if self.ui.stack.currentWidget() is w:
-                name = k
-                break
-        if name and name != "shift_detail":
-            self._rebuild_page(name)
-            toast(self, "Обновлено", f"Страница «{name}» перезагружена из БД")
-
-    def _build(self):
-        self.pages["dashboard"] = self._dash()
-        self.pages["shifts"] = self._shifts()
-        self.pages["shift_detail"] = self._shift_detail()
-        self.pages["workers"] = self._workers()
-        self.pages["tickets"] = self._tickets()
-        self.pages["med"] = self._med()
-        self.pages["notifications"] = self._notif()
-        self.pages["schedules"] = self._sched()
-        self.pages["profile"] = self._profile()
-        if self.user.is_admin:
-            self.pages["users"] = self._users_page()
-            btn_users = QPushButton("Пользователи")
-            btn_users.setCursor(Qt.PointingHandCursor)
-            btn_users.clicked.connect(lambda: self.go("users"))
-            self.nav["users"] = btn_users
-            lay = self.ui.sideLayout
-            lay.insertWidget(lay.count() - 1, btn_users)
-        for w in self.pages.values():
-            self.ui.stack.addWidget(w)
-
-    def go(self, name):
-        if name not in self.pages:
-            return
-        if not self.user.is_admin and name in self.ADMIN_ONLY:
-            return
-        self._current_page = name
-        self.ui.stack.setCurrentWidget(self.pages[name])
-        if self.user.is_admin:
-            titles = {
-                "dashboard": "Дашборд", "shifts": "Смены", "shift_detail": "Детали смены",
-                "workers": "Вахтовики", "tickets": "Билеты", "med": "Медосмотры",
-                "notifications": "Уведомления", "schedules": "Графики",
-                "profile": "Профиль", "users": "Пользователи",             }
-        else:
-            titles = {
-                "dashboard": "Мой кабинет", "shifts": "Мои смены", "shift_detail": "Моя смена",
-                "workers": "Вахтовики", "tickets": "Мои билеты", "med": "Мой медосмотр",
-                "notifications": "Уведомления", "schedules": "Графики", "profile": "Профиль",             }
-        self.ui.pageTitle.setText(titles.get(name, name))
-        nk = "shifts" if name == "shift_detail" else name
-        for k, b in self.nav.items():
-            b.setProperty("active", "true" if k == nk else "false")
-            b.style().unpolish(b)
-            b.style().polish(b)
+    except Exception:
+        return None
 
 
-    def _toggle_language(self):
-        """Переключение RU ↔ EN."""
-        code = toggle_lang()
-        try:
-            QSettings("VahtaOnline", "Desktop").setValue("lang", code)
-        except Exception:
-            pass
-        if hasattr(self, "btn_lang"):
-            self.btn_lang.setText(tr("lang"))
-        win = self.window()
-        if win is not None:
-            role = tr("admin") if self.user.is_admin else tr("user")
-            win.setWindowTitle(f"{tr('app_title')} — {self.user.full_name} ({role})")
-        label_map = {
-            "dashboard": "dashboard", "shifts": "shifts", "workers": "workers",
-            "tickets": "tickets", "med": "med", "schedules": "schedules",
-            "users": "users", "profile": "profile", "notifications": "notifications",
-                    }
-        for key, btn in getattr(self, "nav", {}).items():
-            if key in label_map and hasattr(btn, "setText"):
-                try:
-                    btn.setText(tr(label_map[key]))
-                except Exception:
-                    pass
-        if hasattr(self.ui, "btnReport"):
-            try:
-                self.ui.btnReport.setText(tr("report"))
-            except Exception:
-                pass
-        toast(self, tr("success"), f"Language: {code.upper()}", 2000)
-        try:
-            self._rebuild_page(getattr(self, "_current_page", "dashboard"))
-        except Exception:
-            pass
+def fetch_vahroviki(search: str = "", limit: int = 50) -> list[dict]:
+    sql = """
+        SELECT v.id, v.full_name, v.personnel_no, v.phone, v.email, v.status,
+               (SELECT m.valid_until FROM med_checks m
+                WHERE m.vahrovik_id = v.id AND m.result = 'fit'
+                ORDER BY m.valid_until DESC LIMIT 1) AS med_until
+        FROM vahroviki v
+        WHERE v.deleted_at IS NULL
+    """
+    params: list[Any] = []
+    if search.strip():
+        sql += " AND (v.full_name LIKE %s OR v.personnel_no LIKE %s)"
+        q = f"%{search.strip()}%"
+        params.extend([q, q])
+    sql += " ORDER BY v.full_name LIMIT %s"
+    params.append(limit)
+    try:
+        with db_cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall() or []
+        out = []
+        for r in rows:
+            out.append(
+                {
+                    "id": r["id"],
+                    "full_name": r["full_name"],
+                    "personnel_no": r["personnel_no"],
+                    "phone": r.get("phone"),
+                    "email": r.get("email"),
+                    "status": r["status"],
+                    "status_ru": STATUS_VAH_RU.get(r["status"], r["status"]),
+                    "med_until": _fmt_date(r.get("med_until")),
+                }
+            )
+        return out
+    except Exception:
+        return []
 
 
-    def export_report(self):
-        stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
-        if self.user.is_admin:
-            base_name = f"otchet_admin_{stamp}"
-            header = ["Раздел", "Показатель", "Значение"]
-            rows = []
-            try:
-                st = fetch_dashboard_stats()
-                rows = [
-                    ["Смены", "Активные смены", str(st.get("active_shifts", 0))],
-                    ["Смены", "На смене (in_progress)", str(st.get("on_shift", 0))],
-                    ["Билеты", "На сегодня", str(st.get("tickets_today", 0))],
-                    ["Медосмотры", "Истекают (14 дней)", str(st.get("med_expiring", 0))],
-                ]
-                for sh in fetch_recent_shifts(limit=50):
-                    rows.append([
-                        "Смена",
-                        f"#{sh['id']} {sh['full_name']} {sh['location']} {sh['period']}",
-                        sh["status_ru"],
-                    ])
-            except Exception:
-                rows = [["Ошибка", "Не удалось загрузить данные", ""]]
-        else:
-            base_name = f"otchet_{self.user.login}_{stamp}"
-            header = ["Поле", "Значение", ""]
-            rows = [
-                ["ФИО", self.user.full_name, ""],
-                ["Логин", self.user.login, ""],
-                ["Роль", self.user.role_name, ""],
-            ]
-            vid = resolve_vahrovik_id(self.user)
-            if vid:
-                for sh in fetch_recent_shifts(limit=3, vahrovik_id=vid):
-                    rows.append(["Смена", f"#{sh['id']} {sh['location']} {sh['period']} — {sh['status_ru']}", ""])
-                for t in fetch_tickets(vahrovik_id=vid, limit=5):
-                    rows.append(["Билет", f"{t['flight_no']} {t['route']} — {t['status_ru']}", ""])
+def fetch_tickets(vahrovik_id: Optional[int] = None, limit: int = 50) -> list[dict]:
+    sql = """
+        SELECT t.id, t.vahrovik_id, v.full_name, t.transport, t.flight_no,
+               t.depart_at, t.arrive_at, t.from_city, t.to_city, t.price, t.status
+        FROM tickets t
+        JOIN vahroviki v ON v.id = t.vahrovik_id
+        WHERE 1=1
+    """
+    params: list[Any] = []
+    if vahrovik_id is not None:
+        sql += " AND t.vahrovik_id = %s"
+        params.append(vahrovik_id)
+    sql += " ORDER BY t.depart_at DESC LIMIT %s"
+    params.append(limit)
+    try:
+        with db_cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall() or []
+        out = []
+        for r in rows:
+            route = f"{r.get('from_city') or '?'}→{r.get('to_city') or '?'}"
+            out.append(
+                {
+                    "id": r["id"],
+                    "full_name": r["full_name"],
+                    "transport": r["transport"],
+                    "flight_no": r.get("flight_no") or "—",
+                    "route": route,
+                    "depart_at": r["depart_at"],
+                    "status": r["status"],
+                    "status_ru": STATUS_TICKET_RU.get(r["status"], r["status"]),
+                    "price": r.get("price"),
+                }
+            )
+        return out
+    except Exception:
+        return []
 
-        path, selected_filter = QFileDialog.getSaveFileName(
-            self,
-            "Сохранить отчёт",
-            base_name + ".csv",
-            "CSV (*.csv);;Excel (*.xlsx);;PDF (*.pdf)",
-        )
-        if not path:
-            return
 
-        # Определяем формат по фильтру или расширению
-        filt = (selected_filter or "").lower()
-        low = path.lower()
-        if "xlsx" in filt or low.endswith(".xlsx"):
-            fmt = "xlsx"
-            if not low.endswith(".xlsx"):
-                path += ".xlsx"
-        elif "pdf" in filt or low.endswith(".pdf"):
-            fmt = "pdf"
-            if not low.endswith(".pdf"):
-                path += ".pdf"
-        else:
-            fmt = "csv"
-            if not low.endswith(".csv"):
-                path += ".csv"
+def fetch_med_checks(vahrovik_id: Optional[int] = None, limit: int = 50) -> list[dict]:
+    sql = """
+        SELECT m.id, m.vahrovik_id, v.full_name, m.check_date, m.valid_until,
+               m.result, m.doctor, m.notes
+        FROM med_checks m
+        JOIN vahroviki v ON v.id = m.vahrovik_id
+        WHERE 1=1
+    """
+    params: list[Any] = []
+    if vahrovik_id is not None:
+        sql += " AND m.vahrovik_id = %s"
+        params.append(vahrovik_id)
+    sql += " ORDER BY m.valid_until DESC LIMIT %s"
+    params.append(limit)
+    try:
+        with db_cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall() or []
+        out = []
+        for r in rows:
+            out.append(
+                {
+                    "id": r["id"],
+                    "full_name": r["full_name"],
+                    "check_date": _fmt_date(r["check_date"]),
+                    "valid_until": _fmt_date(r["valid_until"]),
+                    "result": r["result"],
+                    "result_ru": STATUS_MED_RU.get(r["result"], r["result"]),
+                    "doctor": r.get("doctor") or "—",
+                }
+            )
+        return out
+    except Exception:
+        return []
 
-        title = "Вахта Онлайн — отчёт"
-        meta = f"{self.user.full_name} · {self.user.role_name} · {datetime.now().strftime('%d.%m.%Y %H:%M')}"
-        try:
-            if fmt == "csv":
-                with open(path, "w", newline="", encoding="utf-8-sig") as f:
-                    w = csv.writer(f, delimiter=";")
-                    w.writerow([title, meta])
-                    w.writerow([])
-                    w.writerow(header)
-                    w.writerows(rows)
-            elif fmt == "xlsx":
-                self._export_xlsx(path, title, meta, header, rows)
+
+def fetch_med_stats() -> dict:
+    stats = {"expiring": 0, "pending": 0, "valid": 0}
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                """
+                SELECT COUNT(*) AS c FROM med_checks
+                WHERE valid_until BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 14 DAY)
+                  AND result = 'fit'
+                """
+            )
+            stats["expiring"] = int(cur.fetchone()["c"])
+            cur.execute("SELECT COUNT(*) AS c FROM med_checks WHERE result = 'pending'")
+            stats["pending"] = int(cur.fetchone()["c"])
+            cur.execute(
+                """
+                SELECT COUNT(*) AS c FROM med_checks
+                WHERE result = 'fit' AND valid_until >= CURDATE()
+                """
+            )
+            stats["valid"] = int(cur.fetchone()["c"])
+    except Exception:
+        pass
+    return stats
+
+
+def fetch_notifications(user_id: Optional[int] = None, limit: int = 30) -> list[dict]:
+    sql = """
+        SELECT id, user_id, type, title, body, is_read, created_at
+        FROM notifications
+        WHERE 1=1
+    """
+    params: list[Any] = []
+    if user_id is not None:
+        sql += " AND (user_id = %s OR user_id IS NULL)"
+        params.append(user_id)
+    sql += " ORDER BY created_at DESC LIMIT %s"
+    params.append(limit)
+    try:
+        with db_cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall() or []
+        out = []
+        for r in rows:
+            created = r.get("created_at")
+            if isinstance(created, datetime):
+                delta = datetime.now() - created
+                if delta.days >= 1:
+                    time_s = f"{delta.days} дн"
+                elif delta.seconds >= 3600:
+                    time_s = f"{delta.seconds // 3600} ч"
+                else:
+                    time_s = "только что"
             else:
-                self._export_pdf(path, title, meta, header, rows)
-            write_audit(
-                self.user.id, f"export_{fmt}", "report", None,
-                new_value={"path": path, "format": fmt, "rows": len(rows)},
+                time_s = ""
+            out.append(
+                {
+                    "id": r["id"],
+                    "type": r["type"],
+                    "title": r["title"],
+                    "body": r.get("body") or "",
+                    "is_read": bool(r["is_read"]),
+                    "time": time_s,
+                }
             )
-            QMessageBox.information(self, "Отчёт", f"Сохранено ({fmt.upper()}):\n{path}")
-        except ImportError as e:
-            QMessageBox.warning(
-                self, "Библиотека",
-                f"Для формата {fmt.upper()} установите пакет:\n"
-                f"  pip install openpyxl reportlab\n\n{e}",
+        return out
+    except Exception:
+        return []
+
+
+def fetch_schedules() -> list[dict]:
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                "SELECT id, name, days_on, days_off FROM schedules ORDER BY id"
             )
-        except Exception as e:
-            QMessageBox.critical(self, "Ошибка", f"Не удалось сохранить:\n{e}")
-
-    def _export_xlsx(self, path: str, title: str, meta: str, header: list, rows: list) -> None:
-        from openpyxl import Workbook
-        from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
-
-        wb = Workbook()
-        ws = wb.active
-        ws.title = "Отчёт"
-        ws["A1"] = title
-        ws["A1"].font = Font(bold=True, size=14)
-        ws["A2"] = meta
-        ws["A2"].font = Font(italic=True, color="666666")
-        thin = Border(
-            left=Side(style="thin", color="CCCCCC"),
-            right=Side(style="thin", color="CCCCCC"),
-            top=Side(style="thin", color="CCCCCC"),
-            bottom=Side(style="thin", color="CCCCCC"),
-        )
-        header_fill = PatternFill("solid", fgColor="1F4E79")
-        header_font = Font(bold=True, color="FFFFFF")
-        start_row = 4
-        for col, name in enumerate(header, 1):
-            cell = ws.cell(start_row, col, name)
-            cell.fill = header_fill
-            cell.font = header_font
-            cell.alignment = Alignment(horizontal="center")
-            cell.border = thin
-        for r_i, row in enumerate(rows, start_row + 1):
-            for c_i, val in enumerate(row, 1):
-                cell = ws.cell(r_i, c_i, val if val is not None else "")
-                cell.border = thin
-        for col in ws.columns:
-            letter = col[0].column_letter
-            width = max((len(str(c.value or "")) for c in col), default=10)
-            ws.column_dimensions[letter].width = min(max(width + 2, 12), 48)
-        wb.save(path)
-
-    def _export_pdf(self, path: str, title: str, meta: str, header: list, rows: list) -> None:
-        from reportlab.lib import colors
-        from reportlab.lib.pagesizes import A4
-        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-        from reportlab.lib.units import mm
-        from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
-        from reportlab.pdfbase import pdfmetrics
-        from reportlab.pdfbase.ttfonts import TTFont
-
-        # Попытка подключить шрифт с кириллицей (Windows/Linux)
-        font_name = "Helvetica"
-        for candidate in (
-            "C:/Windows/Fonts/arial.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "/System/Library/Fonts/Supplemental/Arial.ttf",
-        ):
-            try:
-                from pathlib import Path as _P
-                if _P(candidate).is_file():
-                    pdfmetrics.registerFont(TTFont("ReportFont", candidate))
-                    font_name = "ReportFont"
-                    break
-            except Exception:
-                continue
-
-        doc = SimpleDocTemplate(path, pagesize=A4, leftMargin=15 * mm, rightMargin=15 * mm,
-                               topMargin=15 * mm, bottomMargin=15 * mm)
-        styles = getSampleStyleSheet()
-        styles.add(ParagraphStyle(name="RuTitle", fontName=font_name, fontSize=14, leading=18, spaceAfter=6))
-        styles.add(ParagraphStyle(name="RuMeta", fontName=font_name, fontSize=9, leading=12, textColor=colors.grey))
-        styles.add(ParagraphStyle(name="RuCell", fontName=font_name, fontSize=9, leading=11))
-
-        story = [
-            Paragraph(title, styles["RuTitle"]),
-            Paragraph(meta, styles["RuMeta"]),
-            Spacer(1, 8),
+            rows = cur.fetchall() or []
+        return [
+            {
+                "id": r["id"],
+                "name": r["name"],
+                "days_on": r["days_on"],
+                "days_off": r["days_off"],
+                "desc": f"{r['days_on']} вахта · {r['days_off']} отдых",
+            }
+            for r in rows
         ]
-        data = [[Paragraph(str(h), styles["RuCell"]) for h in header]]
-        for row in rows:
-            data.append([Paragraph(str(c) if c is not None else "", styles["RuCell"]) for c in row])
+    except Exception:
+        return []
 
-        col_w = [50 * mm, 80 * mm, 40 * mm][: len(header)]
-        table = Table(data, colWidths=col_w, repeatRows=1)
-        table.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F4E79")),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTNAME", (0, 0), (-1, 0), font_name),
-            ("FONTNAME", (0, 1), (-1, -1), font_name),
-            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CCCCCC")),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F5F8FC")]),
-            ("LEFTPADDING", (0, 0), (-1, -1), 4),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-            ("TOPPADDING", (0, 0), (-1, -1), 3),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-        ]))
-        story.append(table)
-        doc.build(story)
 
-    def _rebuild_page(self, name: str):
-        builders = {
-            "dashboard": self._dash, "shifts": self._shifts, "workers": self._workers,
-            "tickets": self._tickets, "med": self._med, "notifications": self._notif,
-            "schedules": self._sched, "profile": self._profile, "users": self._users_page,
+def fetch_tickets_for_shift(shift_id: int) -> list[dict]:
+    sql = """
+        SELECT t.flight_no, t.transport, t.from_city, t.to_city, t.status
+        FROM tickets t
+        WHERE t.shift_id = %s
+        ORDER BY t.depart_at
+    """
+    try:
+        with db_cursor() as cur:
+            cur.execute(sql, (shift_id,))
+            rows = cur.fetchall() or []
+        return [
+            {
+                "flight_no": r.get("flight_no") or "—",
+                "transport": r["transport"],
+                "route": f"{r.get('from_city') or '?'}→{r.get('to_city') or '?'}",
+                "status_ru": STATUS_TICKET_RU.get(r["status"], r["status"]),
+            }
+            for r in rows
+        ]
+    except Exception:
+        return []
+
+
+def fetch_med_for_vahrovik(vahrovik_id: int) -> Optional[dict]:
+    sql = """
+        SELECT check_date, valid_until, result, doctor
+        FROM med_checks
+        WHERE vahrovik_id = %s
+        ORDER BY valid_until DESC
+        LIMIT 1
+    """
+    try:
+        with db_cursor() as cur:
+            cur.execute(sql, (vahrovik_id,))
+            r = cur.fetchone()
+        if not r:
+            return None
+        return {
+            "check_date": _fmt_date(r["check_date"]),
+            "valid_until": _fmt_date(r["valid_until"]),
+            "result_ru": STATUS_MED_RU.get(r["result"], r["result"]),
+            "doctor": r.get("doctor") or "—",
         }
-        if name not in builders:
-            return
-        old = self.pages.get(name)
-        if old is not None:
-            self.ui.stack.removeWidget(old)
-            old.deleteLater()
-        self.pages[name] = builders[name]()
-        self.ui.stack.addWidget(self.pages[name])
-        self.go(name)
+    except Exception:
+        return None
 
 
-    def _dlg_add_worker(self):
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Новый вахтовик")
-        dlg.setMinimumWidth(380)
-        form = QFormLayout(dlg)
-        e_name = QLineEdit(); e_name.setPlaceholderText("Фамилия Имя Отчество")
-        e_tab = QLineEdit(); e_tab.setPlaceholderText("Табельный №")
-        e_phone = QLineEdit(); e_email = QLineEdit()
-        form.addRow("ФИО *", e_name); form.addRow("Таб. № *", e_tab)
-        form.addRow("Телефон", e_phone); form.addRow("Email", e_email)
-        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Save).setText("Сохранить")
-        buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
-        form.addRow(buttons)
-        buttons.accepted.connect(dlg.accept); buttons.rejected.connect(dlg.reject)
-        QShortcut(QKeySequence("Ctrl+S"), dlg, dlg.accept)
-        if dlg.exec() != QDialog.Accepted:
-            return
-        ok, msg = create_vahrovik(e_name.text(), e_tab.text(),
-            phone=e_phone.text().strip() or None, email=e_email.text().strip() or None)
-        if ok:
-            write_audit(self.user.id, "create", "vahroviki", None, new_value={"name": e_name.text()})
-            QMessageBox.information(self, "Вахтовики", msg)
-            self._rebuild_page("workers"); self._rebuild_page("dashboard")
-        else:
-            QMessageBox.warning(self, "Ошибка", msg)
 
-    def _dlg_edit_worker(self, wid: int, data: dict):
-        dlg = QDialog(self)
-        dlg.setWindowTitle(f"Редактировать #{wid}")
-        dlg.setMinimumWidth(380)
-        form = QFormLayout(dlg)
-        e_name = QLineEdit(data.get("full_name", ""))
-        e_tab = QLineEdit(data.get("personnel_no", ""))
-        e_phone = QLineEdit(data.get("phone") or "")
-        e_email = QLineEdit(data.get("email") or "")
-        cb_st = QComboBox()
-        for code, ru in [("active", "Активен"), ("vacation", "Отпуск"), ("fired", "Уволен")]:
-            cb_st.addItem(ru, code)
-            if data.get("status") == code:
-                cb_st.setCurrentIndex(cb_st.count() - 1)
-        form.addRow("ФИО *", e_name); form.addRow("Таб. № *", e_tab)
-        form.addRow("Телефон", e_phone); form.addRow("Email", e_email); form.addRow("Статус", cb_st)
-        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Save).setText("Сохранить")
-        buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
-        form.addRow(buttons)
-        buttons.accepted.connect(dlg.accept); buttons.rejected.connect(dlg.reject)
-        QShortcut(QKeySequence("Ctrl+S"), dlg, dlg.accept)
-        if dlg.exec() != QDialog.Accepted:
-            return
-        ok, msg = update_vahrovik(wid, full_name=e_name.text(), personnel_no=e_tab.text(),
-            phone=e_phone.text().strip() or None, email=e_email.text().strip() or None,
-            status=cb_st.currentData())
-        if ok:
-            write_audit(self.user.id, "update", "vahroviki", wid)
-            QMessageBox.information(self, "Вахтовики", msg)
-            self._rebuild_page("workers")
-        else:
-            QMessageBox.warning(self, "Ошибка", msg)
+# ---------------------------------------------------------------------------
+# Запись в БД (создание / обновление)
+# ---------------------------------------------------------------------------
 
-    def _dlg_import_workers(self):
-        """Мастер импорта вахтовиков: CSV / Excel / JSON + сопоставление колонок + предпросмотр."""
-        path, selected = QFileDialog.getOpenFileName(
-            self,
-            "Импорт вахтовиков",
-            "",
-            "CSV (*.csv);;Excel (*.xlsx *.xls);;JSON (*.json);;Все файлы (*)",
-        )
-        if not path:
-            return
+def create_location(name: str, city: str = None, lat=None, lon=None) -> Optional[int]:
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                "INSERT INTO locations (name, city, lat, lon) VALUES (%s, %s, %s, %s)",
+                (name.strip(), city, lat, lon),
+            )
+            return int(cur.lastrowid)
+    except Exception as e:
+        print("create_location:", e)
+        return None
 
-        raw_rows: list[dict] = []
-        headers: list[str] = []
 
-        try:
-            low = path.lower()
-            if low.endswith((".xlsx", ".xls")):
+def create_vahrovik(
+    full_name: str,
+    personnel_no: str,
+    phone: str = None,
+    email: str = None,
+    status: str = "active",
+) -> tuple[bool, str]:
+    full_name = (full_name or "").strip()
+    personnel_no = (personnel_no or "").strip()
+    if not full_name or not personnel_no:
+        return False, "Укажите ФИО и табельный номер"
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO vahroviki (full_name, personnel_no, phone, email, status)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (full_name, personnel_no, phone or None, email or None, status),
+            )
+            return True, f"Добавлен вахтовик id={cur.lastrowid}"
+    except Exception as e:
+        return False, str(e)
+
+
+def create_shift(
+    vahrovik_id: int,
+    location_id: int,
+    start_date: str,
+    end_date: str,
+    status: str = "new",
+    schedule_id: int = None,
+    created_by: int = None,
+) -> tuple[bool, str]:
+    if not vahrovik_id or not location_id or not start_date or not end_date:
+        return False, "Заполните вахтовика, локацию и даты"
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO shifts (vahrovik_id, location_id, start_date, end_date, status, created_by)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                """,
+                (vahrovik_id, location_id, start_date, end_date, status, created_by),
+            )
+            shift_id = int(cur.lastrowid)
+            if schedule_id:
+                cur.execute(
+                    "INSERT INTO shift_schedule (shift_id, schedule_id) VALUES (%s, %s)",
+                    (shift_id, schedule_id),
+                )
+            return True, f"Смена #{shift_id} создана"
+    except Exception as e:
+        return False, str(e)
+
+
+def create_ticket(
+    vahrovik_id: int,
+    transport: str,
+    depart_at: str,
+    flight_no: str = None,
+    from_city: str = None,
+    to_city: str = None,
+    price=None,
+    shift_id: int = None,
+    status: str = "booked",
+    arrive_at: str = None,
+    external_id: str = None,
+) -> tuple[bool, str]:
+    if not vahrovik_id or not transport or not depart_at:
+        return False, "Укажите вахтовика, транспорт и дату отправления"
+    if transport not in ("plane", "train", "bus"):
+        return False, "Транспорт: plane / train / bus"
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO tickets
+                  (vahrovik_id, shift_id, transport, flight_no, depart_at, arrive_at,
+                   from_city, to_city, price, external_id, status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    vahrovik_id,
+                    shift_id,
+                    transport,
+                    flight_no or None,
+                    depart_at,
+                    arrive_at or None,
+                    from_city or None,
+                    to_city or None,
+                    price,
+                    external_id or None,
+                    status,
+                ),
+            )
+            return True, f"Билет id={cur.lastrowid} создан"
+    except Exception as e:
+        return False, str(e)
+
+
+def create_med_check(
+    vahrovik_id: int,
+    check_date: str,
+    valid_until: str,
+    result: str = "pending",
+    doctor: str = None,
+    notes: str = None,
+) -> tuple[bool, str]:
+    if not vahrovik_id or not check_date or not valid_until:
+        return False, "Укажите вахтовика и даты"
+    if result not in ("fit", "unfit", "pending"):
+        result = "pending"
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO med_checks (vahrovik_id, check_date, valid_until, result, doctor, notes)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                """,
+                (vahrovik_id, check_date, valid_until, result, doctor or None, notes or None),
+            )
+            return True, f"Медосмотр id={cur.lastrowid} сохранён"
+    except Exception as e:
+        return False, str(e)
+
+
+def create_schedule(name: str, days_on: int, days_off: int) -> tuple[bool, str]:
+    name = (name or "").strip()
+    if not name or days_on is None or days_off is None:
+        return False, "Укажите название и число дней"
+    try:
+        days_on = int(days_on)
+        days_off = int(days_off)
+    except (TypeError, ValueError):
+        return False, "Дни должны быть числами"
+    if days_on <= 0 or days_off < 0:
+        return False, "Некорректные дни"
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                "INSERT INTO schedules (name, days_on, days_off) VALUES (%s, %s, %s)",
+                (name, days_on, days_off),
+            )
+            return True, f"График «{name}» создан (id={cur.lastrowid})"
+    except Exception as e:
+        return False, str(e)
+
+
+def fetch_locations() -> list[dict]:
+    try:
+        with db_cursor() as cur:
+            cur.execute("SELECT id, name, city FROM locations ORDER BY name")
+            return list(cur.fetchall() or [])
+    except Exception:
+        return []
+
+
+def fetch_vahroviki_simple() -> list[dict]:
+    """Краткий список для комбобоксов."""
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, full_name, personnel_no FROM vahroviki
+                WHERE deleted_at IS NULL AND status != 'fired'
+                ORDER BY full_name
+                """
+            )
+            return list(cur.fetchall() or [])
+    except Exception:
+        return []
+
+
+# ---------------------------------------------------------------------------
+# Аудит, обновление, soft-delete, импорт, фильтры
+# ---------------------------------------------------------------------------
+
+def write_audit(
+    user_id: Optional[int],
+    action: str,
+    entity: str = None,
+    entity_id: int = None,
+    old_value: Any = None,
+    new_value: Any = None,
+    ip: str = None,
+) -> None:
+    """Записать событие в audit_log."""
+    try:
+        import json as _json
+        with db_cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO audit_log (user_id, action, entity, entity_id, old_value, new_value, ip)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    user_id,
+                    action,
+                    entity,
+                    entity_id,
+                    _json.dumps(old_value, ensure_ascii=False, default=str) if old_value is not None else None,
+                    _json.dumps(new_value, ensure_ascii=False, default=str) if new_value is not None else None,
+                    ip,
+                ),
+            )
+    except Exception:
+        pass
+
+
+def update_vahrovik(
+    vah_id: int,
+    full_name: str = None,
+    personnel_no: str = None,
+    phone: str = None,
+    email: str = None,
+    status: str = None,
+) -> tuple[bool, str]:
+    fields = []
+    params: list[Any] = []
+    if full_name is not None:
+        fields.append("full_name = %s")
+        params.append(full_name.strip())
+    if personnel_no is not None:
+        fields.append("personnel_no = %s")
+        params.append(personnel_no.strip())
+    if phone is not None:
+        fields.append("phone = %s")
+        params.append(phone or None)
+    if email is not None:
+        fields.append("email = %s")
+        params.append(email or None)
+    if status is not None and status in ("active", "vacation", "fired"):
+        fields.append("status = %s")
+        params.append(status)
+    if not fields:
+        return False, "Нет изменений"
+    params.append(vah_id)
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                f"UPDATE vahroviki SET {', '.join(fields)} WHERE id = %s AND deleted_at IS NULL",
+                params,
+            )
+            if cur.rowcount == 0:
+                return False, "Вахтовик не найден"
+            return True, "Данные вахтовика обновлены"
+    except Exception as e:
+        return False, str(e)
+
+
+def soft_delete_vahrovik(vah_id: int) -> tuple[bool, str]:
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                "UPDATE vahroviki SET deleted_at = NOW(), status = 'fired' WHERE id = %s AND deleted_at IS NULL",
+                (vah_id,),
+            )
+            if cur.rowcount == 0:
+                return False, "Вахтовик не найден или уже удалён"
+            app_log("info", "soft_delete_vahrovik", id=vah_id)
+            return True, f"Вахтовик #{vah_id} удалён (soft-delete)"
+    except Exception as e:
+        return False, str(e)
+
+
+def restore_vahrovik(vah_id: int) -> tuple[bool, str]:
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                "UPDATE vahroviki SET deleted_at = NULL, status = 'active' WHERE id = %s AND deleted_at IS NOT NULL",
+                (vah_id,),
+            )
+            if cur.rowcount == 0:
+                return False, "Не найден удалённый вахтовик"
+            app_log("info", "restore_vahrovik", id=vah_id)
+            return True, f"Вахтовик #{vah_id} восстановлен"
+    except Exception as e:
+        return False, str(e)
+
+
+def update_shift_status(shift_id: int, new_status: str) -> tuple[bool, str]:
+    if new_status not in ("new", "in_progress", "done", "cancelled"):
+        return False, "Некорректный статус"
+    try:
+        with db_cursor() as cur:
+            cur.execute("UPDATE shifts SET status = %s WHERE id = %s", (new_status, shift_id))
+            if cur.rowcount == 0:
+                return False, "Смена не найдена"
+            return True, f"Статус смены #{shift_id} → {new_status}"
+    except Exception as e:
+        # Триггер может запретить переход
+        return False, str(e)
+
+
+def delete_ticket(ticket_id: int) -> tuple[bool, str]:
+    try:
+        with db_cursor() as cur:
+            cur.execute("DELETE FROM tickets WHERE id = %s", (ticket_id,))
+            if cur.rowcount == 0:
+                return False, "Билет не найден"
+            return True, f"Билет #{ticket_id} удалён"
+    except Exception as e:
+        return False, str(e)
+
+
+def import_vahroviki_rows(rows: list[dict], user_id: Optional[int] = None) -> tuple[int, int, list[str]]:
+    """
+    Транзакционный импорт вахтовиков.
+    rows — список словарей с ключами: full_name, personnel_no, phone, email, status.
+    Возвращает (успешно, ошибок, список сообщений).
+    При дубликате personnel_no — обновляет запись (и снимает soft-delete).
+    """
+    ok_count = 0
+    err_count = 0
+    messages: list[str] = []
+
+    if not rows:
+        return 0, 0, ["Нет данных для импорта"]
+
+    conn = get_connection(autocommit=False)
+    try:
+        with conn.cursor() as cur:
+            for i, row in enumerate(rows, start=1):
+                name = (row.get("full_name") or "").strip()
+                tab = (row.get("personnel_no") or "").strip()
+
+                if not name or not tab:
+                    err_count += 1
+                    messages.append(f"Строка {i}: отсутствует ФИО или табельный номер")
+                    continue
+
+                phone = (row.get("phone") or "").strip() or None
+                email = (row.get("email") or "").strip() or None
+                status = (row.get("status") or "active").strip().lower()
+                if status not in ("active", "vacation", "fired"):
+                    status = "active"
+
                 try:
-                    from openpyxl import load_workbook
-                except ImportError:
-                    QMessageBox.critical(
-                        self, "Импорт",
-                        "Для Excel нужен пакет:\npip install openpyxl"
+                    cur.execute(
+                        "SELECT id FROM vahroviki WHERE personnel_no = %s LIMIT 1",
+                        (tab,),
                     )
-                    return
-                wb = load_workbook(path, read_only=True, data_only=True)
-                ws = wb.active
-                rows_iter = ws.iter_rows(values_only=True)
-                first = next(rows_iter, None)
-                if not first:
-                    QMessageBox.warning(self, "Импорт", "Файл пуст.")
-                    return
-                headers = [str(c).strip() if c is not None else f"col{i}" for i, c in enumerate(first)]
-                for row in rows_iter:
-                    if all(c is None or str(c).strip() == "" for c in row):
-                        continue
-                    raw_rows.append({
-                        headers[i]: ("" if c is None else str(c).strip())
-                        for i, c in enumerate(row) if i < len(headers)
-                    })
-                wb.close()
+                    existing = cur.fetchone()
+                    if existing:
+                        cur.execute(
+                            """
+                            UPDATE vahroviki
+                            SET full_name = %s, phone = %s, email = %s, status = %s,
+                                deleted_at = NULL, updated_at = NOW()
+                            WHERE personnel_no = %s
+                            """,
+                            (name, phone, email, status, tab),
+                        )
+                        messages.append(f"Строка {i}: обновлён существующий ({tab})")
+                    else:
+                        cur.execute(
+                            """
+                            INSERT INTO vahroviki (full_name, personnel_no, phone, email, status)
+                            VALUES (%s, %s, %s, %s, %s)
+                            """,
+                            (name, tab, phone, email, status),
+                        )
+                    ok_count += 1
+                except Exception as e:
+                    err_count += 1
+                    messages.append(f"Строка {i} ({tab}): {e}")
 
-            elif low.endswith(".json"):
-                import json as _json
-                with open(path, "r", encoding="utf-8") as f:
-                    data = _json.load(f)
-                if isinstance(data, dict):
-                    data = data.get("data") or data.get("items") or data.get("vahroviki") or [data]
-                if not isinstance(data, list) or not data:
-                    QMessageBox.warning(self, "Импорт", "JSON должен содержать список объектов.")
-                    return
-                raw_rows = [
-                    {k: ("" if v is None else str(v).strip()) for k, v in item.items()}
-                    for item in data if isinstance(item, dict)
-                ]
-                headers = list(raw_rows[0].keys()) if raw_rows else []
+            conn.commit()
+            app_log("info", "import_vahroviki", ok=ok_count, err=err_count)
 
-            else:  # CSV
-                with open(path, "r", encoding="utf-8-sig") as f:
-                    sample = f.read(4096)
-                    f.seek(0)
-                    try:
-                        dialect = csv.Sniffer().sniff(sample, delimiters=";,\t")
-                    except csv.Error:
-                        dialect = csv.excel
-                        dialect.delimiter = ";"
-                    reader = csv.DictReader(f, dialect=dialect)
-                    if not reader.fieldnames:
-                        QMessageBox.warning(self, "Импорт", "CSV пуст или без заголовков.")
-                        return
-                    headers = [h.strip() for h in reader.fieldnames]
-                    for raw in reader:
-                        raw_rows.append({k: (v or "").strip() for k, v in raw.items()})
+    except Exception as e:
+        conn.rollback()
+        app_log("error", "import_vahroviki rollback", error=str(e))
+        return 0, len(rows), [f"Транзакция отменена: {e}"]
+    finally:
+        conn.close()
 
-        except Exception as e:
-            QMessageBox.critical(self, "Импорт", f"Ошибка чтения файла:\n{e}")
-            return
+    return ok_count, err_count, messages
 
-        if not raw_rows:
-            QMessageBox.warning(self, "Импорт", "Нет строк для импорта.")
-            return
 
-        # --- Диалог сопоставления колонок ---
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Сопоставление колонок")
-        dlg.setMinimumWidth(560)
-        dlg.setMinimumHeight(440)
-        layout = QVBoxLayout(dlg)
+def import_vahroviki_csv(rows: list[dict]) -> tuple[int, int, list[str]]:
+    """Совместимость со старым вызовом."""
+    return import_vahroviki_rows(rows)
 
-        fname = path.replace("\\", "/").split("/")[-1]
-        layout.addWidget(QLabel(f"<b>Файл:</b> {fname}  ·  строк: {len(raw_rows)}"))
 
-        # Предпросмотр
-        preview_table = QTableWidget(min(5, len(raw_rows)), len(headers))
-        preview_table.setHorizontalHeaderLabels(headers)
-        preview_table.horizontalHeader().setStretchLastSection(True)
-        for r, row in enumerate(raw_rows[:5]):
-            for c, h in enumerate(headers):
-                preview_table.setItem(r, c, QTableWidgetItem(str(row.get(h, ""))[:50]))
-        preview_table.setMaximumHeight(170)
-        layout.addWidget(QLabel("Предпросмотр (первые 5 строк):"))
-        layout.addWidget(preview_table)
+def fetch_vahroviki_filtered(
+    search: str = "",
+    status: str = "",
+    limit: int = 50,
+    include_deleted: bool = False,
+) -> list[dict]:
+    sql = """
+        SELECT v.id, v.full_name, v.personnel_no, v.phone, v.email, v.status,
+               v.deleted_at,
+               (SELECT m.valid_until FROM med_checks m
+                WHERE m.vahrovik_id = v.id AND m.result = 'fit'
+                ORDER BY m.valid_until DESC LIMIT 1) AS med_until
+        FROM vahroviki v
+        WHERE 1=1
+    """
+    params: list[Any] = []
+    if not include_deleted:
+        sql += " AND v.deleted_at IS NULL"
+    if search.strip():
+        sql += " AND (v.full_name LIKE %s OR v.personnel_no LIKE %s)"
+        q = f"%{search.strip()}%"
+        params.extend([q, q])
+    if status and status in ("active", "vacation", "fired"):
+        sql += " AND v.status = %s"
+        params.append(status)
+    sql += " ORDER BY v.full_name LIMIT %s"
+    params.append(limit)
+    try:
+        with db_cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall() or []
+        out = []
+        for r in rows:
+            out.append(
+                {
+                    "id": r["id"],
+                    "full_name": r["full_name"],
+                    "personnel_no": r["personnel_no"],
+                    "phone": r.get("phone"),
+                    "email": r.get("email"),
+                    "status": r["status"],
+                    "status_ru": STATUS_VAH_RU.get(r["status"], r["status"]),
+                    "med_until": _fmt_date(r.get("med_until")),
+                    "is_deleted": r.get("deleted_at") is not None,
+                }
+            )
+        return out
+    except Exception:
+        return []
 
-        layout.addWidget(QLabel("<b>Сопоставьте колонки файла с полями БД:</b>"))
-        form = QFormLayout()
-        target_fields = [
-            ("full_name", "ФИО *"),
-            ("personnel_no", "Табельный № *"),
-            ("phone", "Телефон"),
-            ("email", "Email"),
-            ("status", "Статус (active/vacation/fired)"),
+
+def fetch_shifts_filtered(
+    status: str = "",
+    location_id: int = None,
+    vahrovik_id: Optional[int] = None,
+    limit: int = 50,
+) -> list[dict]:
+    sql = """
+        SELECT s.id, s.vahrovik_id, v.full_name, l.name AS location,
+               s.start_date, s.end_date, s.status,
+               sch.name AS schedule_name
+        FROM shifts s
+        JOIN vahroviki v ON v.id = s.vahrovik_id
+        JOIN locations l ON l.id = s.location_id
+        LEFT JOIN shift_schedule ss ON ss.shift_id = s.id
+        LEFT JOIN schedules sch ON sch.id = ss.schedule_id
+        WHERE 1=1
+    """
+    params: list[Any] = []
+    if vahrovik_id is not None:
+        sql += " AND s.vahrovik_id = %s"
+        params.append(vahrovik_id)
+    if status and status in ("new", "in_progress", "done", "cancelled"):
+        sql += " AND s.status = %s"
+        params.append(status)
+    if location_id:
+        sql += " AND s.location_id = %s"
+        params.append(location_id)
+    sql += " ORDER BY s.start_date DESC LIMIT %s"
+    params.append(limit)
+    try:
+        with db_cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall() or []
+        out = []
+        for r in rows:
+            out.append(
+                {
+                    "id": r["id"],
+                    "vahrovik_id": r["vahrovik_id"],
+                    "full_name": r["full_name"],
+                    "location": r["location"],
+                    "start_date": r["start_date"],
+                    "end_date": r["end_date"],
+                    "period": _fmt_period(r["start_date"], r["end_date"]),
+                    "status": r["status"],
+                    "status_ru": STATUS_SHIFT_RU.get(r["status"], r["status"]),
+                    "schedule_name": r.get("schedule_name") or "—",
+                    "is_new": r["status"] == "new",
+                }
+            )
+        return out
+    except Exception:
+        return []
+
+
+def fetch_audit_log(limit: int = 50, user_id: int = None) -> list[dict]:
+    sql = """
+        SELECT a.id, a.user_id, u.login, a.action, a.entity, a.entity_id,
+               a.created_at
+        FROM audit_log a
+        LEFT JOIN users u ON u.id = a.user_id
+        WHERE 1=1
+    """
+    params: list[Any] = []
+    if user_id is not None:
+        sql += " AND a.user_id = %s"
+        params.append(user_id)
+    sql += " ORDER BY a.created_at DESC LIMIT %s"
+    params.append(limit)
+    try:
+        with db_cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall() or []
+        out = []
+        for r in rows:
+            created = r.get("created_at")
+            time_s = created.strftime("%d.%m.%Y %H:%M") if isinstance(created, datetime) else str(created or "")
+            out.append(
+                {
+                    "id": r["id"],
+                    "login": r.get("login") or "—",
+                    "action": r["action"],
+                    "entity": r.get("entity") or "",
+                    "entity_id": r.get("entity_id"),
+                    "time": time_s,
+                }
+            )
+        return out
+    except Exception:
+        return []
+
+
+def fetch_users() -> list[dict]:
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                """
+                SELECT u.id, u.login, u.email, u.full_name, u.is_blocked,
+                       u.last_login_at, r.code AS role_code, r.name AS role_name
+                FROM users u
+                JOIN roles r ON r.id = u.role_id
+                ORDER BY u.id
+                """
+            )
+            rows = cur.fetchall() or []
+        return [
+            {
+                "id": r["id"],
+                "login": r["login"],
+                "email": r.get("email"),
+                "full_name": r["full_name"],
+                "is_blocked": bool(r["is_blocked"]),
+                "role_code": r["role_code"],
+                "role_name": r["role_name"],
+                "last_login": _fmt_date(r.get("last_login_at")),
+            }
+            for r in rows
         ]
-        combos: dict[str, QComboBox] = {}
-        auto_map = {
-            "full_name": ("full_name", "fio", "фио", "имя", "name", "ф.и.о."),
-            "personnel_no": ("personnel_no", "tab_no", "таб", "табельный", "таб.№", "табельный номер", "номер"),
-            "phone": ("phone", "телефон", "тел", "mobile"),
-            "email": ("email", "почта", "e-mail", "mail"),
-            "status": ("status", "статус", "state"),
-        }
-
-        for key, label in target_fields:
-            cb = QComboBox()
-            cb.addItem("— не использовать —", "")
-            for h in headers:
-                cb.addItem(h, h)
-            for i, h in enumerate(headers):
-                hl = h.lower().strip()
-                if any(a in hl for a in auto_map.get(key, ())):
-                    cb.setCurrentIndex(i + 1)
-                    break
-            combos[key] = cb
-            form.addRow(label, cb)
-
-        layout.addLayout(form)
-
-        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        btns.button(QDialogButtonBox.Ok).setText("Далее")
-        btns.button(QDialogButtonBox.Cancel).setText("Отмена")
-        btns.accepted.connect(dlg.accept)
-        btns.rejected.connect(dlg.reject)
-        layout.addWidget(btns)
-
-        if dlg.exec() != QDialog.Accepted:
-            return
-
-        mapping = {key: cb.currentData() for key, cb in combos.items()}
-        if not mapping.get("full_name") or not mapping.get("personnel_no"):
-            QMessageBox.warning(self, "Импорт", "Обязательно сопоставьте ФИО и табельный номер.")
-            return
-
-        clean_rows = []
-        for raw in raw_rows:
-            clean = {}
-            for target, src in mapping.items():
-                if src:
-                    clean[target] = raw.get(src, "").strip()
-            clean_rows.append(clean)
-
-        preview_txt = "\n".join(
-            f"{r.get('full_name', '?')} · №{r.get('personnel_no', '?')}" for r in clean_rows[:8]
-        )
-        more = f"\n… ещё {len(clean_rows) - 8}" if len(clean_rows) > 8 else ""
-        reply = QMessageBox.question(
-            self,
-            "Подтверждение импорта",
-            f"Будет обработано строк: {len(clean_rows)}\n\n{preview_txt}{more}\n\nПродолжить?",
-            QMessageBox.Yes | QMessageBox.No,
-        )
-        if reply != QMessageBox.Yes:
-            return
-
-        ok_c, err_c, msgs = import_vahroviki_rows(clean_rows, user_id=self.user.id)
-        write_audit(
-            self.user.id,
-            "import_csv",
-            "vahroviki",
-            None,
-            new_value={
-                "ok": ok_c,
-                "errors": err_c,
-                "file": path,
-                "format": path.split(".")[-1].lower(),
-            },
-        )
-
-        detail = "\n".join(msgs[:15])
-        if len(msgs) > 15:
-            detail += f"\n… ещё {len(msgs) - 15} сообщений"
-
-        QMessageBox.information(
-            self,
-            "Импорт завершён",
-            f"Успешно: {ok_c}\nОшибок: {err_c}\n\n{detail}",
-        )
-        self._rebuild_page("workers")
-        self._rebuild_page("dashboard")
-
-    def _dlg_add_shift(self):
-        workers = fetch_vahroviki_simple()
-        locations = fetch_locations()
-        schedules = fetch_schedules()
-        if not workers:
-            QMessageBox.warning(self, "Смены", "Сначала добавьте вахтовиков в БД."); return
-        if not locations:
-            QMessageBox.warning(self, "Смены", "В БД нет локаций. Импортируйте SQL-дамп."); return
-        dlg = QDialog(self); dlg.setWindowTitle("Новая смена"); dlg.setMinimumWidth(420)
-        form = QFormLayout(dlg)
-        cb_w = QComboBox()
-        for w in workers:
-            cb_w.addItem(f"{w['full_name']} (№{w['personnel_no']})", w["id"])
-        cb_l = QComboBox()
-        for loc in locations:
-            cb_l.addItem(loc["name"], loc["id"])
-        d_start = QDateEdit(QDate.currentDate()); d_start.setCalendarPopup(True); d_start.setDisplayFormat("yyyy-MM-dd")
-        d_end = QDateEdit(QDate.currentDate().addDays(30)); d_end.setCalendarPopup(True); d_end.setDisplayFormat("yyyy-MM-dd")
-        cb_sch = QComboBox(); cb_sch.addItem("— без графика —", None)
-        for s in schedules:
-            cb_sch.addItem(s["name"], s["id"])
-        form.addRow("Вахтовик *", cb_w); form.addRow("Локация *", cb_l)
-        form.addRow("Начало *", d_start); form.addRow("Конец *", d_end); form.addRow("График", cb_sch)
-        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Save).setText("Создать")
-        buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
-        form.addRow(buttons)
-        buttons.accepted.connect(dlg.accept); buttons.rejected.connect(dlg.reject)
-        QShortcut(QKeySequence("Ctrl+S"), dlg, dlg.accept)
-        if dlg.exec() != QDialog.Accepted:
-            return
-        ok, msg = create_shift(
-            vahrovik_id=cb_w.currentData(), location_id=cb_l.currentData(),
-            start_date=d_start.date().toString("yyyy-MM-dd"),
-            end_date=d_end.date().toString("yyyy-MM-dd"),
-            status="new", schedule_id=cb_sch.currentData(), created_by=self.user.id)
-        if ok:
-            write_audit(self.user.id, "create", "shifts", None, new_value={"msg": msg})
-            QMessageBox.information(self, "Смены", msg)
-            self._rebuild_page("shifts"); self._rebuild_page("dashboard")
-        else:
-            QMessageBox.warning(self, "Ошибка", msg)
-
-    def _dlg_add_ticket(self):
-        workers = fetch_vahroviki_simple()
-        if not workers:
-            QMessageBox.warning(self, "Билеты", "Нет вахтовиков в БД."); return
-        dlg = QDialog(self); dlg.setWindowTitle("Бронь билета · Транспортное API"); dlg.setMinimumWidth(540)
-        form = QFormLayout(dlg)
-        cb_w = QComboBox()
-        for w in workers:
-            cb_w.addItem(w["full_name"], w["id"])
-        cb_tr = QComboBox()
-        cb_tr.addItem("Самолёт", TRANSPORT_PLANE); cb_tr.addItem("Поезд", TRANSPORT_TRAIN); cb_tr.addItem("Автобус", TRANSPORT_BUS)
-        e_from = QComboBox(); e_from.setEditable(True)
-        e_to = QComboBox(); e_to.setEditable(True)
-        cities = sorted({c for pair in get_popular_routes() for c in pair})
-        for c in cities:
-            e_from.addItem(c); e_to.addItem(c)
-        e_from.setCurrentText("Москва"); e_to.setCurrentText("Ноябрьск")
-        d_dep = QDateEdit(QDate.currentDate().addDays(1)); d_dep.setCalendarPopup(True); d_dep.setDisplayFormat("yyyy-MM-dd")
-        cb_options = QComboBox(); cb_options.setMinimumWidth(440)
-        cb_options.addItem("— нажмите «Найти рейсы» —", None)
-        api_mode = "Яндекс.Расписания" if is_yandex_enabled() else "мок"
-        lbl_info = QLabel(f"Источник: {api_mode}")
-        lbl_info.setWordWrap(True); _cls(lbl_info, "lbl11")
-        btn_search = QPushButton("Найти рейсы"); btn_search.setCursor(Qt.PointingHandCursor)
-        _cls(btn_search, "dark"); btn_search.setFixedHeight(30)
-        form.addRow("Вахтовик *", cb_w); form.addRow("Транспорт *", cb_tr)
-        form.addRow("Откуда *", e_from); form.addRow("Куда *", e_to)
-        form.addRow("Дата отправления *", d_dep); form.addRow(btn_search)
-        form.addRow("Вариант рейса *", cb_options); form.addRow(lbl_info)
-        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Save).setText("Забронировать")
-        buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
-        form.addRow(buttons)
-
-        def do_search():
-            tr = cb_tr.currentData(); fr = e_from.currentText().strip(); to = e_to.currentText().strip()
-            dt = d_dep.date().toString("yyyy-MM-dd")
-            if not fr or not to:
-                QMessageBox.warning(dlg, "Поиск", "Укажите города"); return
-            cb_options.clear(); cb_options.addItem("Идёт поиск…", None); dlg.repaint()
-            try:
-                opts = search_transport(tr, fr, to, dt)
-            except Exception as ex:
-                cb_options.clear(); cb_options.addItem("Ошибка API", None)
-                lbl_info.setText(f"Ошибка: {ex}"); return
-            cb_options.clear()
-            if not opts:
-                cb_options.addItem("Рейсов не найдено", None)
-                lbl_info.setText("Вариантов нет."); return
-            for opt in opts:
-                cb_options.addItem(format_option_label(opt), opt)
-            best = opts[0]
-            src = best.get("source", "api")
-            prices = [o["price"] for o in opts if o.get("price") is not None and float(o.get("price") or 0) > 0]
-            price_s = f"от {int(min(prices)):,} ₽".replace(",", " ") if prices else "цена по запросу"
-            lbl_info.setText(f"Найдено {len(opts)} · {best.get('carrier', '')} · {price_s} · {src}")
-
-        btn_search.clicked.connect(do_search)
-        buttons.accepted.connect(dlg.accept); buttons.rejected.connect(dlg.reject)
-        QShortcut(QKeySequence("Ctrl+S"), dlg, dlg.accept)
-        if dlg.exec() != QDialog.Accepted:
-            return
-        selected = cb_options.currentData()
-        if not selected or not isinstance(selected, dict):
-            QMessageBox.warning(self, "Билеты", "Сначала найдите и выберите рейс."); return
-        ok, msg = create_ticket(
-            vahrovik_id=cb_w.currentData(), transport=selected["transport"],
-            depart_at=selected["depart_at"], arrive_at=selected.get("arrive_at"),
-            flight_no=selected.get("flight_no"), from_city=selected.get("from_city"),
-            to_city=selected.get("to_city"), price=selected.get("price"),
-            external_id=selected.get("external_id"), status="booked")
-        if ok:
-            write_audit(self.user.id, "create", "tickets", None, new_value=selected)
-            QMessageBox.information(self, "Билеты", msg)
-            self._rebuild_page("tickets"); self._rebuild_page("dashboard")
-        else:
-            QMessageBox.warning(self, "Ошибка", msg)
-
-    def _dlg_add_med(self):
-        workers = fetch_vahroviki_simple()
-        if not workers:
-            QMessageBox.warning(self, "Медосмотры", "Нет вахтовиков."); return
-        dlg = QDialog(self); dlg.setWindowTitle("Новый медосмотр"); dlg.setMinimumWidth(380)
-        form = QFormLayout(dlg)
-        cb_w = QComboBox()
-        for w in workers:
-            cb_w.addItem(w["full_name"], w["id"])
-        d_check = QDateEdit(QDate.currentDate()); d_check.setCalendarPopup(True); d_check.setDisplayFormat("yyyy-MM-dd")
-        d_valid = QDateEdit(QDate.currentDate().addMonths(6)); d_valid.setCalendarPopup(True); d_valid.setDisplayFormat("yyyy-MM-dd")
-        cb_res = QComboBox()
-        cb_res.addItem("Годен", "fit"); cb_res.addItem("Не годен", "unfit"); cb_res.addItem("Ожидает", "pending")
-        e_doc = QLineEdit(); e_doc.setPlaceholderText("ФИО врача")
-        form.addRow("Вахтовик *", cb_w); form.addRow("Дата осмотра *", d_check)
-        form.addRow("Годен до *", d_valid); form.addRow("Результат", cb_res); form.addRow("Врач", e_doc)
-        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Save).setText("Сохранить")
-        buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
-        form.addRow(buttons)
-        buttons.accepted.connect(dlg.accept); buttons.rejected.connect(dlg.reject)
-        QShortcut(QKeySequence("Ctrl+S"), dlg, dlg.accept)
-        if dlg.exec() != QDialog.Accepted:
-            return
-        ok, msg = create_med_check(
-            vahrovik_id=cb_w.currentData(),
-            check_date=d_check.date().toString("yyyy-MM-dd"),
-            valid_until=d_valid.date().toString("yyyy-MM-dd"),
-            result=cb_res.currentData(), doctor=e_doc.text().strip() or None)
-        if ok:
-            write_audit(self.user.id, "create", "med_checks", None)
-            QMessageBox.information(self, "Медосмотры", msg)
-            self._rebuild_page("med"); self._rebuild_page("dashboard")
-        else:
-            QMessageBox.warning(self, "Ошибка", msg)
-
-    def _dlg_add_schedule(self):
-        dlg = QDialog(self); dlg.setWindowTitle("Новый график"); dlg.setMinimumWidth(320)
-        form = QFormLayout(dlg)
-        e_name = QLineEdit(); e_name.setPlaceholderText("Например 30/30")
-        e_on = QLineEdit("15"); e_off = QLineEdit("15")
-        form.addRow("Название *", e_name); form.addRow("Дней вахты *", e_on); form.addRow("Дней отдыха *", e_off)
-        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Save).setText("Создать")
-        buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
-        form.addRow(buttons)
-        buttons.accepted.connect(dlg.accept); buttons.rejected.connect(dlg.reject)
-        QShortcut(QKeySequence("Ctrl+S"), dlg, dlg.accept)
-        if dlg.exec() != QDialog.Accepted:
-            return
-        try:
-            days_on = int(e_on.text()); days_off = int(e_off.text())
-        except ValueError:
-            QMessageBox.warning(self, "Ошибка", "Дни должны быть числами"); return
-        ok, msg = create_schedule(e_name.text(), days_on, days_off)
-        if ok:
-            write_audit(self.user.id, "create", "schedules", None, new_value={"name": e_name.text()})
-            QMessageBox.information(self, "Графики", msg)
-            self._rebuild_page("schedules")
-        else:
-            QMessageBox.warning(self, "Ошибка", msg)
+    except Exception:
+        return []
 
 
-    def _dash(self):
-        p = QWidget()
-        ui = Ui_DashboardPage(); ui.setupUi(p)
-        while p.layout().count():
-            item = p.layout().takeAt(0)
-            if item.widget(): item.widget().deleteLater()
-        lay = p.layout(); lay.setContentsMargins(14, 12, 14, 12); lay.setSpacing(10)
-        st = fetch_dashboard_stats()
-        row = QHBoxLayout(); row.setSpacing(8)
-        for title, key in [("Активные смены", "active_shifts"), ("На смене", "on_shift"),
-                           ("Билеты сегодня", "tickets_today"), ("Мед. истекают", "med_expiring")]:
-            c = card(); cl = QVBoxLayout(c); cl.setContentsMargins(12, 10, 12, 10)
-            cl.addWidget(lb(title, 11)); cl.addWidget(lb(str(st.get(key, 0)), 22, True)); row.addWidget(c)
-        lay.addLayout(row)
-        # Погода по основным локациям
-        weather_box = card()
-        wl = QVBoxLayout(weather_box)
-        wl.setContentsMargins(12, 10, 12, 10)
-        src = "OpenWeather" if is_openweather_enabled() else "мок"
-        wl.addWidget(lb(f"Погода на локациях ({src})", 13, True))
-        for city in ("Ноябрьск", "Сургут", "Новый Уренгой", "Тюмень"):
-            w = get_weather(city)
-            line = QHBoxLayout()
-            line.addWidget(lb(city, 12, True))
-            line.addWidget(lb(format_weather_label(w), 12))
-            line.addStretch()
-            wl.addLayout(line)
-        lay.addWidget(weather_box)
-        box = card(); bl = QVBoxLayout(box); bl.setContentsMargins(12, 10, 12, 10)
-        bl.addWidget(lb("Последние смены", 13, True))
-        vah_id = None if self.user.is_admin else resolve_vahrovik_id(self.user)
-        for sh in fetch_recent_shifts(limit=6, vahrovik_id=vah_id):
-            line = QHBoxLayout()
-            line.addWidget(lb(f"#{sh['id']} {sh['full_name'][:18]}", 12))
-            line.addWidget(lb(sh["location"][:14], 11)); line.addWidget(lb(sh["period"], 11))
-            st_lbl = QLabel(sh["status_ru"]); _cls(st_lbl, "statusOut" if sh["is_new"] else "status")
-            line.addWidget(st_lbl); line.addStretch(); bl.addLayout(line)
-        lay.addWidget(box, 1)
-        if self.user.is_admin:
-            actions = QHBoxLayout()
-            b1 = btn_dark("+ Смена", 32); b1.clicked.connect(self._dlg_add_shift)
-            b2 = btn_dark("+ Вахтовик", 32); b2.clicked.connect(self._dlg_add_worker)
-            b3 = btn_dark("Импорт CSV", 32); b3.clicked.connect(self._dlg_import_workers)
-            b4 = btn_dark("Очистить кеш API", 32); b4.clicked.connect(self._clear_cache)
-            for b in (b1, b2, b3, b4): actions.addWidget(b)
-            actions.addStretch(); lay.addLayout(actions)
-        return p
-
-    def _clear_cache(self):
-        n1 = clear_transport_cache()
-        n2 = clear_weather_cache()
-        n = n1 + n2
-        write_audit(self.user.id, "clear_cache", "api_cache", None, new_value={"transport": n1, "weather": n2})
-        QMessageBox.information(self, "Кеш", f"Удалено записей кеша: транспорт {n1}, погода {n2}")
-
-    def _shifts(self):
-        p = QWidget(); ui = Ui_ShiftsPage(); ui.setupUi(p)
-        while p.layout().count():
-            item = p.layout().takeAt(0)
-            if item.widget(): item.widget().deleteLater()
-        lay = p.layout(); lay.setContentsMargins(14, 12, 14, 12); lay.setSpacing(8)
-        filt = card(); filt.setFixedHeight(44); fl = QHBoxLayout(filt); fl.setContentsMargins(10, 6, 10, 6)
-        cb_status = QComboBox()
-        cb_status.addItem("Статус: Все", "")
-        for code, ru in [("new", "Новая"), ("in_progress", "В работе"), ("done", "Заверш."), ("cancelled", "Отмена")]:
-            cb_status.addItem(f"Статус: {ru}", code)
-        if self._filter_shift_status:
-            idx = cb_status.findData(self._filter_shift_status)
-            if idx >= 0: cb_status.setCurrentIndex(idx)
-        def on_status(i):
-            self._filter_shift_status = cb_status.currentData() or ""
-            self._rebuild_page("shifts")
-        cb_status.currentIndexChanged.connect(on_status)
-        fl.addWidget(cb_status); fl.addStretch()
-        if self.user.is_admin:
-            b_add = btn_dark("+ Создать", 28); b_add.clicked.connect(self._dlg_add_shift); fl.addWidget(b_add)
-        lay.addWidget(filt)
-        table = card(); tl = QVBoxLayout(table); tl.setContentsMargins(10, 8, 10, 8); tl.setSpacing(3)
-        hdr = QHBoxLayout()
-        for t, w in [("ID", 50), ("Вахтовик", 130), ("Локация", 90), ("Даты", 110), ("Статус", 70)]:
-            x = lb(t, 11, True); x.setFixedWidth(w); hdr.addWidget(x)
-        hdr.addStretch(); tl.addLayout(hdr); tl.addWidget(hline())
-        vah_id = None if self.user.is_admin else resolve_vahrovik_id(self.user)
-        rows = fetch_shifts_filtered(status=self._filter_shift_status, vahrovik_id=vah_id, limit=30)
-        for sh in rows:
-            row = QHBoxLayout(); sid = f"#{sh['id']}"
-            for t, w in [(sid, 50), (sh["full_name"][:18], 130), (sh["location"][:14], 90), (sh["period"], 110)]:
-                x = lb(t, 12); x.setFixedWidth(w); row.addWidget(x)
-            b = QLabel(sh["status_ru"]); b.setFixedWidth(70); b.setAlignment(Qt.AlignCenter)
-            _cls(b, "statusOut" if sh["is_new"] else "status"); row.addWidget(b)
-            op = QPushButton("→"); op.setFixedWidth(28); op.setCursor(Qt.PointingHandCursor); _cls(op, "link")
-            shift_id = sh["id"]
-            op.clicked.connect(lambda checked=False, sid=shift_id: self._open_shift(sid)); row.addWidget(op)
-            if self.user.is_admin and sh["status"] in ("new", "in_progress"):
-                btn_st = QPushButton("↻"); btn_st.setFixedWidth(28); btn_st.setToolTip("Сменить статус")
-                btn_st.setCursor(Qt.PointingHandCursor); _cls(btn_st, "link")
-                btn_st.clicked.connect(lambda checked=False, sid=shift_id, st=sh["status"]: self._cycle_shift_status(sid, st))
-                row.addWidget(btn_st)
-            row.addStretch(); tl.addLayout(row)
-        if not rows:
-            tl.addWidget(lb("Нет смен", 12, align=Qt.AlignCenter))
-        tl.addWidget(lb(f"Записей: {len(rows)}", 11, align=Qt.AlignCenter))
-        lay.addWidget(table, 1)
-        return p
-
-    def _cycle_shift_status(self, shift_id: int, current: str):
-        order = ["new", "in_progress", "done"]
-        try:
-            i = order.index(current); new_st = order[min(i + 1, len(order) - 1)]
-        except ValueError:
-            new_st = "in_progress"
-        if new_st == current:
-            QMessageBox.information(self, "Статус", "Дальнейший переход недоступен."); return
-        ok, msg = update_shift_status(shift_id, new_st)
-        if ok:
-            write_audit(self.user.id, "update_status", "shifts", shift_id,
-                        old_value={"status": current}, new_value={"status": new_st})
-            toast(self, "Статус", msg)
-            self._rebuild_page("shifts"); self._rebuild_page("dashboard")
-        else:
-            QMessageBox.warning(self, "Ошибка", msg)
-
-    def _open_shift(self, shift_id: int):
-        self._current_shift_id = shift_id
-        old = self.pages.get("shift_detail")
-        if old is not None:
-            self.ui.stack.removeWidget(old); old.deleteLater()
-        self.pages["shift_detail"] = self._shift_detail()
-        self.ui.stack.addWidget(self.pages["shift_detail"])
-        self.go("shift_detail")
-
-    def _shift_detail(self):
-        p = QWidget(); ui = Ui_ShiftDetailPage(); ui.setupUi(p)
-        while p.layout().count():
-            item = p.layout().takeAt(0)
-            if item.widget(): item.widget().deleteLater()
-        old = p.layout(); QWidget().setLayout(old)
-        lay = QHBoxLayout(p); lay.setContentsMargins(14, 12, 14, 12); lay.setSpacing(10)
-        shift_id = getattr(self, "_current_shift_id", None)
-        if shift_id is None:
-            lst = fetch_recent_shifts(limit=1)
-            if not self.user.is_admin:
-                vid = resolve_vahrovik_id(self.user)
-                lst = fetch_recent_shifts(limit=1, vahrovik_id=vid)
-            shift_id = lst[0]["id"] if lst else None
-        sh = fetch_shift_by_id(shift_id) if shift_id else None
-        main = card(); ml = QVBoxLayout(main); ml.setContentsMargins(12, 10, 12, 10); ml.setSpacing(4)
-        back = QPushButton("← К списку"); back.setCursor(Qt.PointingHandCursor); _cls(back, "link")
-        back.clicked.connect(lambda: self.go("shifts")); ml.addWidget(back)
-        ml.addWidget(lb("Основная информация", 13, True))
-        if sh:
-            for t, v in [("Вахтовик", sh["full_name"]), ("Локация", sh["location"]),
-                         ("Период", sh["period"]),
-                         ("График / Статус", f"{sh['schedule_name']} · {sh['status_ru']}")]:
-                ml.addWidget(lb(t, 11))
-                box = QLabel(v); _cls(box, "boxSoft"); box.setContentsMargins(8, 7, 8, 7); ml.addWidget(box)
-        else:
-            ml.addWidget(lb("Смена не найдена", 12))
-        w = QFrame(); _cls(w, "boxSoft"); wl = QVBoxLayout(w); wl.setContentsMargins(8, 6, 8, 6)
-        wl.addWidget(lb("Погода (OpenWeather)", 11, True))
-        ml.addWidget(w); ml.addStretch()
-        lay.addWidget(main, 3)
-        side = QVBoxLayout(); side.setSpacing(8)
-        t = card(); tl = QVBoxLayout(t); tl.setContentsMargins(10, 8, 10, 8); tl.addWidget(lb("Билеты", 13, True))
-        tickets = fetch_tickets_for_shift(shift_id) if shift_id else []
-        if tickets:
-            for tk in tickets:
-                box = QFrame(); _cls(box, "boxSoft"); bl = QVBoxLayout(box); bl.setContentsMargins(8, 6, 8, 6)
-                bl.addWidget(lb(f"{tk['flight_no']} · {tk['transport']}", 12, True))
-                bl.addWidget(lb(f"{tk['route']} · {tk['status_ru']}", 11)); tl.addWidget(box)
-        else:
-            tl.addWidget(lb("Нет билетов", 11))
-        if self.user.is_admin:
-            tl.addWidget(btn_dark("+ Билет", 30))
-        side.addWidget(t)
-        m = card(); mdl = QVBoxLayout(m); mdl.setContentsMargins(10, 8, 10, 8); mdl.addWidget(lb("Медосмотр", 13, True))
-        med = fetch_med_for_vahrovik(sh["vahrovik_id"]) if sh else None
-        if med:
-            for s in [f"Пройден: {med['check_date']}", f"До: {med['valid_until']}", f"{med['result_ru']} · {med['doctor']}"]:
-                mdl.addWidget(lb(s, 12))
-        else:
-            mdl.addWidget(lb("Нет данных", 12))
-        side.addWidget(m); side.addStretch(); lay.addLayout(side, 2)
-        return p
+def set_user_blocked(user_id: int, blocked: bool) -> tuple[bool, str]:
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                "UPDATE users SET is_blocked = %s WHERE id = %s",
+                (1 if blocked else 0, user_id),
+            )
+            return True, "OK"
+    except Exception as e:
+        return False, str(e)
 
 
-    def _workers(self):
-        p = QWidget(); ui = Ui_WorkersPage(); ui.setupUi(p)
-        while p.layout().count():
-            item = p.layout().takeAt(0)
-            if item.widget(): item.widget().deleteLater()
-        lay = p.layout(); lay.setContentsMargins(14, 12, 14, 12); lay.setSpacing(10)
-        filt = card(); filt.setFixedHeight(44); fl = QHBoxLayout(filt); fl.setContentsMargins(10, 6, 10, 6)
-        e = QLineEdit(); e.setPlaceholderText("Поиск ФИО / таб.№  (Ctrl+F)")
-        e.setText(self._filter_worker_search); self._search_edit = e
-        cb_st = QComboBox(); cb_st.addItem("Статус: Все", "")
-        for code, ru in [("active", "Активен"), ("vacation", "Отпуск"), ("fired", "Уволен")]:
-            cb_st.addItem(f"Статус: {ru}", code)
-        if self._filter_worker_status:
-            idx = cb_st.findData(self._filter_worker_status)
-            if idx >= 0: cb_st.setCurrentIndex(idx)
-        def apply_filter():
-            self._filter_worker_search = e.text().strip()
-            self._filter_worker_status = cb_st.currentData() or ""
-            self._rebuild_page("workers")
-        e.returnPressed.connect(apply_filter)
-        cb_st.currentIndexChanged.connect(lambda: apply_filter())
-        fl.addWidget(e, 1); fl.addWidget(cb_st)
-        if self.user.is_admin:
-            from PySide6.QtWidgets import QCheckBox
-            cb_del = QCheckBox("Корзина")
-            cb_del.setChecked(bool(getattr(self, "_filter_include_deleted", False)))
-            def on_del(state):
-                self._filter_include_deleted = bool(state)
-                self._rebuild_page("workers")
-            cb_del.stateChanged.connect(on_del)
-            fl.addWidget(cb_del)
-            b_add = btn_dark("+ Добавить", 28); b_add.clicked.connect(self._dlg_add_worker); fl.addWidget(b_add)
-            b_imp = btn_dark("Импорт CSV", 28); b_imp.clicked.connect(self._dlg_import_workers); fl.addWidget(b_imp)
-        lay.addWidget(filt)
-        if getattr(self, "_filter_include_deleted", False) and self.user.is_admin:
-            workers = fetch_deleted_vahroviki(limit=30)
-        else:
-            workers = fetch_vahroviki_filtered(search=self._filter_worker_search,
-                                               status=self._filter_worker_status, limit=20)
-        cards = QHBoxLayout(); cards.setSpacing(8)
-        for w in workers[:4]:
-            c = card(); cl = QVBoxLayout(c); cl.setContentsMargins(10, 12, 10, 12); cl.setSpacing(4)
-            av = QLabel(); av.setFixedSize(44, 44); _cls(av, "avatar")
-            cl.addWidget(av, alignment=Qt.AlignCenter)
-            cl.addWidget(lb(w["full_name"][:20], 12, True, align=Qt.AlignCenter))
-            cl.addWidget(lb(f"№ {w['personnel_no']}", 11, align=Qt.AlignCenter))
-            cl.addWidget(lb(f"Мед: {w['med_until']}", 11, align=Qt.AlignCenter))
-            b = QLabel(w["status_ru"]); b.setAlignment(Qt.AlignCenter); _cls(b, "status")
-            cl.addWidget(b, alignment=Qt.AlignCenter)
-            if self.user.is_admin:
-                row_btns = QHBoxLayout()
-                if w.get("is_deleted"):
-                    br = QPushButton("Восст."); br.setFixedHeight(24); br.setCursor(Qt.PointingHandCursor); _cls(br, "link")
-                    br.clicked.connect(lambda checked=False, wid=w["id"], name=w["full_name"]: self._restore_worker(wid, name))
-                    row_btns.addWidget(br)
-                else:
-                    be = QPushButton("Изм."); be.setFixedHeight(24); be.setCursor(Qt.PointingHandCursor); _cls(be, "link")
-                    be.clicked.connect(lambda checked=False, wid=w["id"], data=w: self._dlg_edit_worker(wid, data))
-                    bd = QPushButton("Удал."); bd.setFixedHeight(24); bd.setCursor(Qt.PointingHandCursor); _cls(bd, "link")
-                    bd.clicked.connect(lambda checked=False, wid=w["id"], name=w["full_name"]: self._delete_worker(wid, name))
-                    row_btns.addWidget(be); row_btns.addWidget(bd)
-                cl.addLayout(row_btns)
-            cards.addWidget(c)
-        if not workers:
-            cards.addWidget(lb("Нет вахтовиков", 12))
-        lay.addLayout(cards)
-        if len(workers) > 4:
-            table = card(); tl = QVBoxLayout(table); tl.setContentsMargins(10, 8, 10, 8)
-            for w in workers[4:]:
-                row = QHBoxLayout()
-                row.addWidget(lb(w["full_name"][:24], 12), 2)
-                row.addWidget(lb(f"№ {w['personnel_no']}", 11), 1)
-                row.addWidget(lb(w["status_ru"], 11), 1)
-                row.addWidget(lb(f"Мед: {w['med_until']}", 11), 1)
-                if self.user.is_admin:
-                    be = QPushButton("Изм."); be.setFixedWidth(40); _cls(be, "link")
-                    be.clicked.connect(lambda checked=False, wid=w["id"], data=w: self._dlg_edit_worker(wid, data))
-                    row.addWidget(be)
-                tl.addLayout(row)
-            lay.addWidget(table)
-        note = QFrame(); _cls(note, "note"); nl = QVBoxLayout(note); nl.setContentsMargins(10, 8, 10, 8)
-        nl.addWidget(lb(f"Записей в списке: {len(workers)}", 11))
-        lay.addWidget(note); lay.addStretch()
-        return p
+def reset_user_password(user_id: int, new_password: str) -> tuple[bool, str]:
+    if not new_password or len(new_password) < 4:
+        return False, "Пароль слишком короткий"
+    try:
+        hashed = bcrypt.hashpw(new_password.encode("utf-8"), bcrypt.gensalt(rounds=12)).decode("utf-8")
+        with db_cursor() as cur:
+            cur.execute(
+                "UPDATE users SET password_hash = %s, failed_attempts = 0 WHERE id = %s",
+                (hashed, user_id),
+            )
+            return True, "Пароль обновлён"
+    except Exception as e:
+        return False, str(e)
 
-    def _delete_worker(self, wid: int, name: str):
-        reply = QMessageBox.question(self, "Удаление",
-            f"Удалить вахтовика «{name}» (soft-delete)?\nСвязанные смены/билеты сохранятся.",
-            QMessageBox.Yes | QMessageBox.No)
-        if reply != QMessageBox.Yes:
-            return
-        ok, msg = soft_delete_vahrovik(wid)
-        if ok:
-            write_audit(self.user.id, "soft_delete", "vahroviki", wid)
-            QMessageBox.information(self, "Вахтовики", msg)
-            self._rebuild_page("workers")
-        else:
-            QMessageBox.warning(self, "Ошибка", msg)
 
-    def _restore_worker(self, wid: int, name: str):
-        reply = QMessageBox.question(
-            self, "Восстановление",
-            f"Восстановить вахтовика «{name}» из корзины?",
-            QMessageBox.Yes | QMessageBox.No,
-        )
-        if reply != QMessageBox.Yes:
-            return
-        ok, msg = restore_vahrovik(wid)
-        if ok:
-            write_audit(self.user.id, "restore", "vahroviki", wid)
-            app_log("info", "ui restore", user=self.user.login, id=wid)
-            QMessageBox.information(self, "Вахтовики", msg)
-            self._rebuild_page("workers")
-        else:
-            QMessageBox.warning(self, "Ошибка", msg)
-
-    def _tickets(self):
-        p = QWidget(); ui = Ui_TicketsPage(); ui.setupUi(p)
-        while p.layout().count():
-            item = p.layout().takeAt(0)
-            if item.widget(): item.widget().deleteLater()
-        lay = p.layout(); lay.setContentsMargins(14, 12, 14, 12); lay.setSpacing(8)
-        filt = card(); filt.setFixedHeight(40); fl = QHBoxLayout(filt); fl.setContentsMargins(10, 6, 10, 6)
-        for t in ["Статус: Все", "Транспорт: Все"]:
-            c = QLabel(t); _cls(c, "chip"); fl.addWidget(c)
-        fl.addStretch()
-        if self.user.is_admin:
-            b_add = btn_dark("+ Бронь", 28); b_add.clicked.connect(self._dlg_add_ticket); fl.addWidget(b_add)
-        lay.addWidget(filt)
-        table = card(); tl = QVBoxLayout(table); tl.setContentsMargins(10, 8, 10, 8); tl.setSpacing(3)
-        hdr = QHBoxLayout()
-        for t, w in [("Вахтовик", 100), ("Рейс", 70), ("Маршрут", 120), ("Цена", 70), ("Статус", 70)]:
-            x = lb(t, 11, True); x.setFixedWidth(w); hdr.addWidget(x)
-        hdr.addStretch(); tl.addLayout(hdr); tl.addWidget(hline())
-        vah_id = None if self.user.is_admin else resolve_vahrovik_id(self.user)
-        trows = fetch_tickets(vahrovik_id=vah_id, limit=30)
-        for r in trows:
-            row = QHBoxLayout()
-            raw_price = r.get("price")
-            try:
-                price_s = "—" if raw_price is None or float(raw_price) <= 0 else f"{int(float(raw_price)):,} ₽".replace(",", " ")
-            except (TypeError, ValueError):
-                price_s = "—"
-            for t, w in [(r["full_name"][:16], 100), (r["flight_no"][:12], 70), (r["route"][:22], 120), (price_s, 70), (r["status_ru"], 70)]:
-                x = lb(t, 12); x.setFixedWidth(w); row.addWidget(x)
-            row.addStretch(); tl.addLayout(row); tl.addWidget(hline())
-        if not trows:
-            tl.addWidget(lb("Нет билетов", 12, align=Qt.AlignCenter))
-        lay.addWidget(table, 1)
-        note = QFrame(); _cls(note, "note"); nl = QVBoxLayout(note); nl.setContentsMargins(10, 8, 10, 8)
-        nl.addWidget(lb(f"Билетов: {len(trows)}", 11))
-        lay.addWidget(note)
-        return p
-
-    def _med(self):
-        p = QWidget(); ui = Ui_MedChecksPage(); ui.setupUi(p)
-        while p.layout().count():
-            item = p.layout().takeAt(0)
-            if item.widget(): item.widget().deleteLater()
-        lay = p.layout(); lay.setContentsMargins(14, 12, 14, 12); lay.setSpacing(8)
-        ms = fetch_med_stats()
-        alerts = QHBoxLayout(); alerts.setSpacing(8)
-        for t, v in [("Истекают", str(ms.get("expiring", 0))), ("Ожидают", str(ms.get("pending", 0))),
-                     ("Действит.", str(ms.get("valid", 0)))]:
-            c = QFrame(); _cls(c, "note"); cl = QVBoxLayout(c); cl.setContentsMargins(10, 6, 10, 6)
-            cl.addWidget(lb(t, 11)); cl.addWidget(lb(v, 18, True)); alerts.addWidget(c)
-        lay.addLayout(alerts)
-        table = card(); tl = QVBoxLayout(table); tl.setContentsMargins(10, 8, 10, 8); tl.setSpacing(3)
-        hdr = QHBoxLayout()
-        for t, w in [("Вахтовик", 110), ("Пройден", 80), ("До", 80), ("Рез-т", 70)]:
-            x = lb(t, 11, True); x.setFixedWidth(w); hdr.addWidget(x)
-        hdr.addStretch(); tl.addLayout(hdr); tl.addWidget(hline())
-        vah_id = None if self.user.is_admin else resolve_vahrovik_id(self.user)
-        mrows = fetch_med_checks(vahrovik_id=vah_id, limit=30)
-        for r in mrows:
-            row = QHBoxLayout()
-            for t, w in [(r["full_name"][:18], 110), (r["check_date"], 80), (r["valid_until"], 80), (r["result_ru"], 70)]:
-                x = lb(t, 12); x.setFixedWidth(w); row.addWidget(x)
-            row.addStretch(); tl.addLayout(row)
-        if not mrows:
-            tl.addWidget(lb("Нет записей", 12, align=Qt.AlignCenter))
-        lay.addWidget(table, 1)
-        form = card(); fl = QVBoxLayout(form); fl.setContentsMargins(10, 8, 10, 8); fl.setSpacing(5)
-        fl.addWidget(lb("Добавить медосмотр", 13, True))
-        if self.user.is_admin:
-            b_save = btn_dark("Добавить запись…", 32); b_save.clicked.connect(self._dlg_add_med); fl.addWidget(b_save)
-        else:
-            fl.addWidget(lb("Только просмотр. Изменения вносит медслужба / диспетчер.", 11))
-        lay.addWidget(form)
-        return p
-
-    def _notif(self):
-        p = QWidget(); ui = Ui_NotificationsPage(); ui.setupUi(p)
-        while p.layout().count():
-            item = p.layout().takeAt(0)
-            if item.widget(): item.widget().deleteLater()
-        lay = p.layout(); lay.setContentsMargins(14, 12, 14, 12); lay.setSpacing(8)
-        filt = card(); filt.setFixedHeight(40); fl = QHBoxLayout(filt); fl.setContentsMargins(10, 5, 10, 5)
-        fl.addWidget(chip("Все", True))
-        for t in ["Непрочит.", "Info", "Warn"]:
-            fl.addWidget(chip(t))
-        fl.addStretch(); lay.addWidget(filt)
-        lst = card(); ll = QVBoxLayout(lst); ll.setContentsMargins(10, 8, 10, 8); ll.setSpacing(5)
-        notes = fetch_notifications(self.user.id, limit=20)
-        for n in notes:
-            box = QFrame(); _cls(box, "boxMuted" if not n["is_read"] else "boxSoft")
-            bl = QHBoxLayout(box); bl.setContentsMargins(8, 6, 8, 6)
-            bl.addWidget(lb("●" if not n["is_read"] else "○", 12, True))
-            col = QVBoxLayout(); col.setSpacing(1)
-            col.addWidget(lb(n["title"][:50], 12, True)); col.addWidget(lb(n["body"][:60], 11))
-            bl.addLayout(col, 1); bl.addWidget(lb(n["time"], 11)); ll.addWidget(box)
-        if not notes:
-            ll.addWidget(lb("Нет уведомлений", 12, align=Qt.AlignCenter))
-        if self.user.is_admin:
-            ll.addWidget(lb("Журнал аудита (последние)", 13, True))
-            for a in fetch_audit_log(limit=10):
-                ll.addWidget(lb(
-                    f"{a['time']} · {a['login']} · {a['action']} {a['entity']} #{a.get('entity_id') or ''}", 11))
-        ll.addStretch(); lay.addWidget(lst, 1)
-        return p
-
-    def _sched(self):
-        p = QWidget(); ui = Ui_SchedulesPage(); ui.setupUi(p)
-        while p.layout().count():
-            item = p.layout().takeAt(0)
-            if item.widget(): item.widget().deleteLater()
-        old = p.layout(); QWidget().setLayout(old)
-        lay = QHBoxLayout(p); lay.setContentsMargins(14, 12, 14, 12); lay.setSpacing(10)
-        left = card(); ll = QVBoxLayout(left); ll.setContentsMargins(10, 10, 10, 10); ll.setSpacing(5)
-        ll.addWidget(lb("Шаблоны", 14, True))
-        for s in fetch_schedules():
-            box = QFrame(); _cls(box, "boxSoft"); bl = QVBoxLayout(box); bl.setContentsMargins(8, 6, 8, 6)
-            bl.addWidget(lb(s["name"], 13, True)); bl.addWidget(lb(s["desc"], 11)); ll.addWidget(box)
-        if self.user.is_admin:
-            b_new = btn_dark("+ Новый", 32); b_new.clicked.connect(self._dlg_add_schedule); ll.addWidget(b_new)
-        ll.addStretch(); lay.addWidget(left, 2)
-        right = card(); rl = QVBoxLayout(right); rl.setContentsMargins(10, 10, 10, 10); rl.setSpacing(5)
-        rl.addWidget(lb("Создать график", 14, True))
-        if self.user.is_admin:
-            b_save = btn_dark("Создать график…", 32); b_save.clicked.connect(self._dlg_add_schedule); rl.addWidget(b_save)
-        else:
-            rl.addWidget(lb("Только просмотр", 11))
-        rl.addSpacing(8); rl.addWidget(lb("Календарь", 13, True))
-        cal = QHBoxLayout()
-        for d in ["1", "2", "3", "4", "5"]:
-            cell = QLabel(d); cell.setFixedSize(36, 30); cell.setAlignment(Qt.AlignCenter); _cls(cell, "chip")
-            cal.addWidget(cell)
-        cal.addStretch(); rl.addLayout(cal)
-        rl.addWidget(lb("■ Вахта  □ Отдых  ░ Нет", 11)); rl.addStretch(); lay.addWidget(right, 3)
-        return p
-
-    def _export_audit_csv(self):
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Экспорт аудита", "audit_log.csv", "CSV (*.csv);;Все файлы (*)"
-        )
-        if not path:
-            return
-        if not path.lower().endswith(".csv"):
-            path += ".csv"
-        rows = export_audit_rows(limit=500)
-        try:
-            with open(path, "w", newline="", encoding="utf-8-sig") as f:
-                w = csv.writer(f, delimiter=";")
-                w.writerow(["id", "login", "action", "entity", "entity_id", "time"])
-                for a in rows:
-                    w.writerow([a.get("id"), a.get("login"), a.get("action"),
-                                a.get("entity"), a.get("entity_id"), a.get("time")])
-            write_audit(self.user.id, "export_csv", "audit_log", None, new_value={"n": len(rows)})
-            app_log("info", "export audit", n=len(rows))
-            QMessageBox.information(self, "Аудит", f"Записей: {len(rows)}\n{path}")
-        except Exception as e:
-            QMessageBox.critical(self, "Ошибка", str(e))
-
-    def _users_page(self):
-        p = QWidget(); lay = QVBoxLayout(p); lay.setContentsMargins(14, 12, 14, 12); lay.setSpacing(8)
-        head = QHBoxLayout()
-        head.addWidget(lb("Управление пользователями", 14, True))
-        head.addStretch()
-        b_aud = btn_dark("Экспорт аудита", 28)
-        b_aud.clicked.connect(self._export_audit_csv)
-        head.addWidget(b_aud)
-        lay.addLayout(head)
-        table = card(); tl = QVBoxLayout(table); tl.setContentsMargins(10, 8, 10, 8)
-        for u in fetch_users():
-            row = QHBoxLayout()
-            row.addWidget(lb(f"{u['login']} · {u['full_name'][:20]}", 12), 2)
-            row.addWidget(lb(u["role_name"], 11), 1)
-            st = "заблокирован" if u["is_blocked"] else "активен"
-            row.addWidget(lb(st, 11), 1)
-            row.addWidget(lb(f"вход: {u['last_login']}", 11), 1)
-            if u["id"] != self.user.id:
-                b_block = QPushButton("Разблок." if u["is_blocked"] else "Блок.")
-                b_block.setFixedWidth(70); _cls(b_block, "link")
-                blocked = u["is_blocked"]; uid = u["id"]
-                b_block.clicked.connect(lambda checked=False, i=uid, b=blocked: self._toggle_block(i, not b))
-                row.addWidget(b_block)
-                b_pwd = QPushButton("Пароль"); b_pwd.setFixedWidth(60); _cls(b_pwd, "link")
-                b_pwd.clicked.connect(lambda checked=False, i=uid: self._reset_pwd(i))
-                row.addWidget(b_pwd)
-            tl.addLayout(row); tl.addWidget(hline())
-        lay.addWidget(table, 1)
-        return p
-
-    def _toggle_block(self, user_id: int, block: bool):
-        ok, msg = set_user_blocked(user_id, block)
-        if ok:
-            write_audit(self.user.id, "block_user" if block else "unblock_user", "users", user_id)
-            self._rebuild_page("users")
-        else:
-            QMessageBox.warning(self, "Ошибка", msg)
-
-    def _reset_pwd(self, user_id: int):
-        dlg = QDialog(self); dlg.setWindowTitle("Сброс пароля"); form = QFormLayout(dlg)
-        e = QLineEdit(); e.setEchoMode(QLineEdit.Password); e.setPlaceholderText("Новый пароль (мин. 4 символа)")
-        form.addRow("Пароль", e)
-        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Save).setText("Сохранить"); form.addRow(buttons)
-        buttons.accepted.connect(dlg.accept); buttons.rejected.connect(dlg.reject)
-        if dlg.exec() != QDialog.Accepted:
-            return
-        ok, msg = reset_user_password(user_id, e.text())
-        if ok:
-            write_audit(self.user.id, "reset_password", "users", user_id)
-            QMessageBox.information(self, "Пароль", msg)
-        else:
-            QMessageBox.warning(self, "Ошибка", msg)
-
-    def _profile(self):
-        p = QWidget(); ui = Ui_ProfilePage(); ui.setupUi(p)
-        while p.layout().count():
-            item = p.layout().takeAt(0)
-            if item.widget(): item.widget().deleteLater()
-        lay = p.layout(); lay.setContentsMargins(14, 12, 14, 12); lay.setSpacing(10)
-        c = card(); cl = QVBoxLayout(c); cl.setContentsMargins(12, 16, 12, 16)
-        av = QLabel(); av.setFixedSize(64, 64); _cls(av, "avatarLg")
-        cl.addWidget(av, alignment=Qt.AlignCenter)
-        cl.addWidget(lb(self.user.full_name, 15, True, align=Qt.AlignCenter))
-        cl.addWidget(lb(f"{self.user.login} · {self.user.role_name}", 12, align=Qt.AlignCenter))
-        enabled, _sec = fetch_user_totp(self.user.id)
-        status_2fa = "2FA: включена" if enabled else "2FA: выключена"
-        cl.addWidget(lb(status_2fa, 11, align=Qt.AlignCenter))
-        lay.addWidget(c)
-        for t in ["Личные данные", "Настройки уведомлений"]:
-            b = QPushButton(t); b.setFixedHeight(40); b.setCursor(Qt.PointingHandCursor); _cls(b, "card")
-            b.clicked.connect(lambda checked=False, x=t: QMessageBox.information(self, x, "Раздел в разработке."))
-            lay.addWidget(b)
-        # Безопасность / 2FA
-        b_sec = QPushButton(tr("security")); b_sec.setFixedHeight(40)
-        b_sec.setCursor(Qt.PointingHandCursor); _cls(b_sec, "card")
-        b_sec.clicked.connect(self._dlg_security_2fa)
-        lay.addWidget(b_sec)
-        lay.addStretch()
-        out = btn_dark("Выйти из аккаунта", 40); out.clicked.connect(self.on_logout); lay.addWidget(out)
-        return p
-
-    def _dlg_security_2fa(self):
-        """Настройка 2FA: Google Authenticator с 16-символьным ключом."""
-        enabled, secret = fetch_user_totp(self.user.id)
-        dlg = QDialog(self)
-        dlg.setWindowTitle(tr("totp_title"))
-        dlg.setMinimumWidth(420)
-        lay = QVBoxLayout(dlg)
-        lay.addWidget(QLabel(tr("totp_setup_hint")))
-
-        if enabled and secret:
-            lay.addWidget(QLabel(f"<b>{tr('totp_secret_label')}:</b>"))
-            sec_edit = QLineEdit(secret)
-            sec_edit.setReadOnly(True)
-            sec_edit.setEchoMode(QLineEdit.Normal)
-            lay.addWidget(sec_edit)
-            uri = get_totp_uri(secret, self.user.login)
-            uri_edit = QLineEdit(uri)
-            uri_edit.setReadOnly(True)
-            lay.addWidget(QLabel("otpauth URI:"))
-            lay.addWidget(uri_edit)
-            btn_dis = QPushButton(tr("totp_disable"))
-            btn_dis.clicked.connect(lambda: self._do_disable_totp(dlg))
-            lay.addWidget(btn_dis)
-        else:
-            # генерация нового 16-символьного секрета
-            new_secret = generate_totp_secret(16)
-            lay.addWidget(QLabel(f"<b>{tr('totp_secret_label')}:</b>"))
-            sec_edit = QLineEdit(new_secret)
-            sec_edit.setReadOnly(True)
-            lay.addWidget(sec_edit)
-            uri = get_totp_uri(new_secret, self.user.login)
-            uri_edit = QLineEdit(uri)
-            uri_edit.setReadOnly(True)
-            lay.addWidget(QLabel("otpauth URI:"))
-            lay.addWidget(uri_edit)
-            lay.addWidget(QLabel(tr("totp_confirm") + ":"))
-            code_edit = QLineEdit()
-            code_edit.setMaxLength(6)
-            code_edit.setPlaceholderText("000000")
-            lay.addWidget(code_edit)
-
-            def _confirm():
-                code = code_edit.text().strip()
-                if not verify_totp(new_secret, code):
-                    QMessageBox.warning(dlg, tr("totp_title"), tr("totp_invalid"))
-                    return
-                ok, msg = enable_user_totp(self.user.id, new_secret)
-                if ok:
-                    self.user.totp_enabled = True
-                    self.user.totp_secret = new_secret
-                    write_audit(self.user.id, "enable_2fa", "users", self.user.id)
-                    QMessageBox.information(dlg, tr("totp_title"), tr("totp_enabled_ok"))
-                    dlg.accept()
-                    self._rebuild_page("profile")
-                else:
-                    QMessageBox.warning(dlg, tr("error"), msg)
-
-            btn_en = QPushButton(tr("totp_enable"))
-            btn_en.clicked.connect(_confirm)
-            lay.addWidget(btn_en)
-
-        buttons = QDialogButtonBox(QDialogButtonBox.Close)
-        buttons.button(QDialogButtonBox.Close).setText(tr("cancel"))
-        buttons.rejected.connect(dlg.reject)
-        buttons.accepted.connect(dlg.accept)
-        lay.addWidget(buttons)
-        dlg.exec()
-
-    def _do_disable_totp(self, parent_dlg):
-        # подтверждение текущим кодом
-        code_dlg = QDialog(parent_dlg)
-        code_dlg.setWindowTitle(tr("totp_title"))
-        fl = QFormLayout(code_dlg)
-        fl.addRow(QLabel(tr("totp_prompt")))
-        edit = QLineEdit(); edit.setMaxLength(6); edit.setPlaceholderText("000000")
-        fl.addRow("Код:", edit)
-        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        fl.addRow(bb)
-        bb.accepted.connect(code_dlg.accept)
-        bb.rejected.connect(code_dlg.reject)
-        if code_dlg.exec() != QDialog.Accepted:
-            return
-        enabled, secret = fetch_user_totp(self.user.id)
-        if not secret or not verify_totp(secret, edit.text().strip()):
-            QMessageBox.warning(parent_dlg, tr("totp_title"), tr("totp_invalid"))
-            return
-        ok, msg = disable_user_totp(self.user.id)
-        if ok:
-            self.user.totp_enabled = False
-            self.user.totp_secret = None
-            write_audit(self.user.id, "disable_2fa", "users", self.user.id)
-            QMessageBox.information(parent_dlg, tr("totp_title"), tr("totp_disabled_ok"))
-            parent_dlg.accept()
-            self._rebuild_page("profile")
-        else:
-            QMessageBox.warning(parent_dlg, tr("error"), msg)
+def fetch_deleted_vahroviki(limit: int = 50) -> list[dict]:
+    """Корзина soft-delete."""
+    sql = """
+        SELECT v.id, v.full_name, v.personnel_no, v.phone, v.email, v.status, v.deleted_at
+        FROM vahroviki v WHERE v.deleted_at IS NOT NULL
+        ORDER BY v.deleted_at DESC LIMIT %s
+    """
+    try:
+        with db_cursor() as cur:
+            cur.execute(sql, (limit,))
+            rows = cur.fetchall() or []
+        return [{
+            "id": r["id"], "full_name": r["full_name"], "personnel_no": r["personnel_no"],
+            "phone": r.get("phone"), "email": r.get("email"), "status": r["status"],
+            "status_ru": STATUS_VAH_RU.get(r["status"], r["status"]),
+            "is_deleted": True, "deleted_at": _fmt_date(r.get("deleted_at")),
+            "med_until": "—",
+        } for r in rows]
+    except Exception:
+        return []
 
 
 
-class MainWindow(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle(tr("app_title"))
-        self.setMinimumSize(1024, 768)
-        self.resize(1100, 800)
-        self.current_user = None
-        self.stack = QStackedWidget()
-        self.setCentralWidget(self.stack)
-        self.login = LoginPage(self._enter)
-        self.shell = None
-        self.stack.addWidget(self.login)
 
-        # Иконка приложения
-        icon_path = app_icon_path()
-        if icon_path:
-            icon = QIcon(icon_path)
-            self.setWindowIcon(icon)
-            QApplication.instance().setWindowIcon(icon)
-
-        # Восстановление размера/позиции окна
-        self._settings = QSettings("VahtaOnline", "Desktop")
-        geo = self._settings.value("geometry")
-        if geo is not None:
-            self.restoreGeometry(geo)
-
-    def closeEvent(self, event):
-        try:
-            self._settings.setValue("geometry", self.saveGeometry())
-        except Exception:
-            pass
-        super().closeEvent(event)
-
-    def _enter(self, user: AuthUser):
-        self.current_user = user
-        if self.shell:
-            self.stack.removeWidget(self.shell)
-            self.shell.deleteLater()
-        self.shell = AppShell(self._logout, user)
-        self.stack.addWidget(self.shell)
-        self.stack.setCurrentWidget(self.shell)
-        role = tr("admin") if user.is_admin else tr("user")
-        self.setWindowTitle(f"{tr('app_title')} — {user.full_name} ({role})")
-
-    def _logout(self):
-        if self.current_user:
-            write_audit(self.current_user.id, "logout", "users", self.current_user.id)
-        self.current_user = None
-        self.setWindowTitle(tr("app_title"))
-        self.stack.setCurrentWidget(self.login)
-        if self.shell:
-            self.stack.removeWidget(self.shell)
-            self.shell.deleteLater()
-            self.shell = None
-        self.login.ui.editPassword.clear()
+def export_audit_rows(limit: int = 500) -> list[dict]:
+    return fetch_audit_log(limit=limit)
 
 
-def main():
-    import os
-    app = QApplication(sys.argv)
-    app.setApplicationName("Vahta Online")
-    app.setOrganizationName("VahtaOnline")
-    app.setStyle("Fusion")
-    app.setAttribute(Qt.AA_UseStyleSheetPropagationInWidgetStyles, True)
+# ---------------------------------------------------------------------------
+# TOTP / Google Authenticator (16-символьный base32-секрет)
+# ---------------------------------------------------------------------------
 
-    # Иконка на уровне приложения (док / панель задач)
-    icon_path = app_icon_path()
-    if icon_path:
-        app.setWindowIcon(QIcon(icon_path))
-
-    # Язык из настроек
-    settings = QSettings("VahtaOnline", "Desktop")
-    lang = settings.value("lang", "ru")
-    if lang in ("ru", "en"):
-        set_lang(lang)
-
-    win = MainWindow()
-    win.show()
-    sys.exit(app.exec())
+_TOTP_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 
 
-if __name__ == "__main__":
-    main()
+def generate_totp_secret(length: int = 16) -> str:
+    """Сгенерировать base32-секрет фиксированной длины (по умолчанию 16)."""
+    return "".join(secrets.choice(_TOTP_ALPHABET) for _ in range(length))
+
+
+def verify_totp(secret: str, code: str, window: int = 1) -> bool:
+    """Проверить 6-значный код Google Authenticator."""
+    if not secret or not code:
+        return False
+    code = str(code).strip().replace(" ", "")
+    if not code.isdigit() or len(code) != 6:
+        return False
+    try:
+        totp = pyotp.TOTP(secret)
+        return bool(totp.verify(code, valid_window=window))
+    except Exception:
+        return False
+
+
+def get_totp_uri(secret: str, login: str, issuer: str = "Vahta Online") -> str:
+    """otpauth:// URI для Google Authenticator."""
+    return pyotp.TOTP(secret).provisioning_uri(name=login, issuer_name=issuer)
+
+
+def enable_user_totp(user_id: int, secret: str) -> tuple[bool, str]:
+    """Включить 2FA: сохранить секрет и поставить totp_enabled=1."""
+    if not secret or len(secret) < 16:
+        return False, "Некорректный секрет"
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                "UPDATE users SET totp_secret = %s, totp_enabled = 1 WHERE id = %s",
+                (secret, user_id),
+            )
+            if cur.rowcount == 0:
+                return False, "Пользователь не найден"
+        return True, "2FA включена"
+    except Exception as e:
+        # колонка totp_secret может отсутствовать — подсказка
+        return False, str(e)
+
+
+def disable_user_totp(user_id: int) -> tuple[bool, str]:
+    """Отключить 2FA и очистить секрет."""
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                "UPDATE users SET totp_secret = NULL, totp_enabled = 0 WHERE id = %s",
+                (user_id,),
+            )
+            if cur.rowcount == 0:
+                return False, "Пользователь не найден"
+        return True, "2FA отключена"
+    except Exception as e:
+        return False, str(e)
+
+
+def fetch_user_totp(user_id: int) -> tuple[bool, Optional[str]]:
+    """Вернуть (enabled, secret)."""
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                "SELECT totp_enabled, totp_secret FROM users WHERE id = %s",
+                (user_id,),
+            )
+            row = cur.fetchone()
+        if not row:
+            return False, None
+        return bool(row.get("totp_enabled")), row.get("totp_secret")
+    except Exception:
+        return False, None
