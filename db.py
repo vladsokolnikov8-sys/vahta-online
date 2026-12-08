@@ -945,50 +945,96 @@ def delete_ticket(ticket_id: int) -> tuple[bool, str]:
         return False, str(e)
 
 
-def import_vahroviki_csv(rows: list[dict]) -> tuple[int, int, list[str]]:
-    """Импорт вахтовиков в одной транзакции. Возвращает (ok, err, messages)."""
+def import_vahroviki_rows(rows: list[dict], user_id: Optional[int] = None) -> tuple[int, int, list[str]]:
+    """
+    Транзакционный импорт вахтовиков.
+    rows — список словарей с ключами: full_name, personnel_no, phone, email, status.
+    Возвращает (успешно, ошибок, список сообщений).
+    При дубликате personnel_no — обновляет запись (и снимает soft-delete).
+    """
     ok_count = 0
     err_count = 0
     messages: list[str] = []
+
+    if not rows:
+        return 0, 0, ["Нет данных для импорта"]
+
     conn = get_connection(autocommit=False)
     try:
         with conn.cursor() as cur:
             for i, row in enumerate(rows, start=1):
-                name = (row.get("full_name") or row.get("fio") or row.get("ФИО") or "").strip()
-                tab = (
-                    row.get("personnel_no") or row.get("tab_no")
-                    or row.get("таб") or row.get("табельный") or ""
-                ).strip()
+                name = (row.get("full_name") or "").strip()
+                tab = (row.get("personnel_no") or "").strip()
+
                 if not name or not tab:
                     err_count += 1
-                    messages.append(f"Строка {i}: нет ФИО или табельного номера")
+                    messages.append(f"Строка {i}: отсутствует ФИО или табельный номер")
                     continue
-                phone = (row.get("phone") or row.get("телефон") or "").strip() or None
-                email = (row.get("email") or row.get("почта") or "").strip() or None
-                status = (row.get("status") or row.get("статус") or "active").strip().lower()
+
+                phone = (row.get("phone") or "").strip() or None
+                email = (row.get("email") or "").strip() or None
+                status = (row.get("status") or "active").strip().lower()
                 if status not in ("active", "vacation", "fired"):
                     status = "active"
+
                 try:
                     cur.execute(
-                        """
-                        INSERT INTO vahroviki (full_name, personnel_no, phone, email, status)
-                        VALUES (%s, %s, %s, %s, %s)
-                        """,
-                        (name, tab, phone, email, status),
+                        "SELECT id FROM vahroviki WHERE personnel_no = %s LIMIT 1",
+                        (tab,),
                     )
+                    existing = cur.fetchone()
+                    if existing:
+                        cur.execute(
+                            """
+                            UPDATE vahroviki
+                            SET full_name = %s, phone = %s, email = %s, status = %s,
+                                deleted_at = NULL, updated_at = NOW()
+                            WHERE personnel_no = %s
+                            """,
+                            (name, phone, email, status, tab),
+                        )
+                        messages.append(f"Строка {i}: обновлён существующий ({tab})")
+                    else:
+                        cur.execute(
+                            """
+                            INSERT INTO vahroviki (full_name, personnel_no, phone, email, status)
+                            VALUES (%s, %s, %s, %s, %s)
+                            """,
+                            (name, tab, phone, email, status),
+                        )
                     ok_count += 1
                 except Exception as e:
                     err_count += 1
-                    messages.append(f"Строка {i}: {e}")
+                    messages.append(f"Строка {i} ({tab}): {e}")
+
             conn.commit()
-            app_log("info", "import_vahroviki_csv", ok=ok_count, err=err_count)
+            app_log("info", "import_vahroviki", ok=ok_count, err=err_count)
+
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO sync_queue (entity, operation, payload, status)
+                    VALUES ('vahroviki', 'create', %s, 'pending')
+                    """,
+                    (json.dumps({"imported": ok_count, "errors": err_count}, ensure_ascii=False),),
+                )
+                conn.commit()
+            except Exception:
+                pass
+
     except Exception as e:
         conn.rollback()
-        app_log("error", "import_vahroviki_csv rollback", error=str(e))
+        app_log("error", "import_vahroviki rollback", error=str(e))
         return 0, len(rows), [f"Транзакция отменена: {e}"]
     finally:
         conn.close()
+
     return ok_count, err_count, messages
+
+
+def import_vahroviki_csv(rows: list[dict]) -> tuple[int, int, list[str]]:
+    """Совместимость со старым вызовом."""
+    return import_vahroviki_rows(rows)
 
 
 def fetch_vahroviki_filtered(
