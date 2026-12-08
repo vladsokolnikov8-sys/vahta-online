@@ -36,9 +36,11 @@ from db import (
     fetch_med_for_vahrovik, fetch_med_stats, fetch_notifications, fetch_recent_shifts,
     fetch_schedules, fetch_shift_by_id, fetch_shifts_filtered, fetch_tickets,
     fetch_tickets_for_shift, fetch_users, fetch_vahroviki, fetch_vahroviki_filtered,
-    fetch_vahroviki_simple, fetch_sync_queue, import_vahroviki_csv, import_vahroviki_rows,
+    fetch_vahroviki_simple, import_vahroviki_csv, import_vahroviki_rows,
     reset_user_password, resolve_vahrovik_id, restore_vahrovik, set_user_blocked,
     soft_delete_vahrovik, update_shift_status, update_vahrovik, write_audit, app_log,
+    generate_totp_secret, verify_totp, get_totp_uri, enable_user_totp,
+    disable_user_totp, fetch_user_totp,
 )
 from transport_api import (
     TRANSPORT_BUS, TRANSPORT_PLANE, TRANSPORT_TRAIN, clear_transport_cache,
@@ -68,8 +70,7 @@ _I18N = {
         "users": "Пользователи",
         "profile": "Профиль",
         "notifications": "Уведомления",
-        "sync": "Синхронизация",
-        "report": "Отчёт",
+                "report": "Отчёт",
         "lang": "EN",
         "search": "Поиск…",
         "save": "Сохранить",
@@ -86,9 +87,18 @@ _I18N = {
         "db_error": "Нет подключения к MySQL.",
         "bad_creds": "Неверный логин или пароль, либо аккаунт заблокирован.",
         "forgot": "Обратитесь к администратору для сброса пароля.\nАдмин может сбросить пароль в разделе «Пользователи».",
-        "sync_title": "Очередь синхронизации",
-        "sync_empty": "Очередь пуста",
-        "window_restored": "Размер и позиция окна восстановлены",
+                        "window_restored": "Размер и позиция окна восстановлены",
+        "totp_title": "Двухфакторная аутентификация",
+        "totp_prompt": "Введите 6-значный код из Google Authenticator",
+        "totp_invalid": "Неверный код 2FA",
+        "totp_enable": "Включить 2FA (Google Authenticator)",
+        "totp_disable": "Отключить 2FA",
+        "totp_secret_label": "Секретный ключ (16 символов)",
+        "totp_setup_hint": "Добавьте ключ вручную в Google Authenticator или отсканируйте URI.",
+        "totp_confirm": "Подтвердите код из приложения",
+        "totp_enabled_ok": "2FA успешно включена",
+        "totp_disabled_ok": "2FA отключена",
+        "security": "Безопасность",
     },
     "en": {
         "app_title": "Shift Online",
@@ -103,8 +113,7 @@ _I18N = {
         "users": "Users",
         "profile": "Profile",
         "notifications": "Notifications",
-        "sync": "Sync",
-        "report": "Report",
+                "report": "Report",
         "lang": "RU",
         "search": "Search…",
         "save": "Save",
@@ -121,9 +130,18 @@ _I18N = {
         "db_error": "No MySQL connection.",
         "bad_creds": "Wrong login or password, or account is blocked.",
         "forgot": "Contact the administrator to reset the password.\nAdmin can reset it in the Users section.",
-        "sync_title": "Sync queue",
-        "sync_empty": "Queue is empty",
-        "window_restored": "Window size and position restored",
+                        "window_restored": "Window size and position restored",
+        "totp_title": "Two-factor authentication",
+        "totp_prompt": "Enter the 6-digit code from Google Authenticator",
+        "totp_invalid": "Invalid 2FA code",
+        "totp_enable": "Enable 2FA (Google Authenticator)",
+        "totp_disable": "Disable 2FA",
+        "totp_secret_label": "Secret key (16 characters)",
+        "totp_setup_hint": "Add the key manually in Google Authenticator or use the URI.",
+        "totp_confirm": "Confirm the code from the app",
+        "totp_enabled_ok": "2FA enabled successfully",
+        "totp_disabled_ok": "2FA disabled",
+        "security": "Security",
     },
 }
 
@@ -232,24 +250,62 @@ class LoginPage(QWidget):
         login = self.ui.editLogin.text().strip()
         password = self.ui.editPassword.text()
         if not login or not password:
-            QMessageBox.warning(self, "Ошибка", "Введите логин и пароль.")
+            QMessageBox.warning(self, "Ошибка", tr("login_hint"))
             return
         ok, msg = check_connection()
         if not ok:
             QMessageBox.critical(
                 self, "База данных",
-                f"Нет подключения к MySQL.\n\n{msg}\n\n"
+                f"{tr('db_error')}\n\n{msg}\n\n"
                 "Проверьте настройки в db.py (хост, порт, пароль) и что сервер запущен.",
             )
             return
         user = authenticate(login, password)
         if user is None:
             write_audit(None, "login_failed", "users", None, new_value={"login": login})
-            QMessageBox.warning(self, "Ошибка", "Неверный логин или пароль, либо аккаунт заблокирован.")
+            QMessageBox.warning(self, "Ошибка", tr("bad_creds"))
             return
-        write_audit(user.id, "login", "users", user.id, new_value={"login": user.login})
-        app_log("info", "login", login=user.login)
+        # 2FA: если включена — запросить код Google Authenticator
+        if user.totp_enabled:
+            if not user.totp_secret:
+                QMessageBox.warning(
+                    self, tr("totp_title"),
+                    "2FA включена, но секрет отсутствует. Обратитесь к администратору.",
+                )
+                return
+            code = self._ask_totp_code()
+            if code is None:
+                return  # отмена
+            if not verify_totp(user.totp_secret, code):
+                write_audit(user.id, "login_2fa_failed", "users", user.id)
+                QMessageBox.warning(self, tr("totp_title"), tr("totp_invalid"))
+                return
+        write_audit(user.id, "login", "users", user.id, new_value={"login": user.login, "2fa": user.totp_enabled})
+        app_log("info", "login", login=user.login, totp=user.totp_enabled)
         self.on_ok(user)
+
+    def _ask_totp_code(self) -> Optional[str]:
+        """Диалог ввода 6-значного кода Google Authenticator."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle(tr("totp_title"))
+        dlg.setMinimumWidth(320)
+        form = QFormLayout(dlg)
+        form.addRow(QLabel(tr("totp_prompt")))
+        edit = QLineEdit()
+        edit.setMaxLength(6)
+        edit.setPlaceholderText("000000")
+        edit.setEchoMode(QLineEdit.Password)
+        form.addRow("Код:", edit)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText(tr("ok"))
+        buttons.button(QDialogButtonBox.Cancel).setText(tr("cancel"))
+        form.addRow(buttons)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        edit.returnPressed.connect(dlg.accept)
+        if dlg.exec() != QDialog.Accepted:
+            return None
+        return edit.text().strip()
 
 
 class AppShell(QWidget):
@@ -343,7 +399,6 @@ class AppShell(QWidget):
         self.pages["notifications"] = self._notif()
         self.pages["schedules"] = self._sched()
         self.pages["profile"] = self._profile()
-        self.pages["sync"] = self._page_sync()
         if self.user.is_admin:
             self.pages["users"] = self._users_page()
             btn_users = QPushButton("Пользователи")
@@ -352,15 +407,6 @@ class AppShell(QWidget):
             self.nav["users"] = btn_users
             lay = self.ui.sideLayout
             lay.insertWidget(lay.count() - 1, btn_users)
-        # кнопка синхронизации в сайдбаре
-        btn_sync = QPushButton(tr("sync"))
-        btn_sync.setCursor(Qt.PointingHandCursor)
-        btn_sync.clicked.connect(lambda: self.go("sync"))
-        try:
-            self.ui.sideLayout.insertWidget(self.ui.sideLayout.count() - 1, btn_sync)
-        except Exception:
-            pass
-        self.nav["sync"] = btn_sync
         for w in self.pages.values():
             self.ui.stack.addWidget(w)
 
@@ -376,14 +422,12 @@ class AppShell(QWidget):
                 "dashboard": "Дашборд", "shifts": "Смены", "shift_detail": "Детали смены",
                 "workers": "Вахтовики", "tickets": "Билеты", "med": "Медосмотры",
                 "notifications": "Уведомления", "schedules": "Графики",
-                "profile": "Профиль", "users": "Пользователи", "sync": "Синхронизация",
-            }
+                "profile": "Профиль", "users": "Пользователи",             }
         else:
             titles = {
                 "dashboard": "Мой кабинет", "shifts": "Мои смены", "shift_detail": "Моя смена",
                 "workers": "Вахтовики", "tickets": "Мои билеты", "med": "Мой медосмотр",
-                "notifications": "Уведомления", "schedules": "Графики", "profile": "Профиль", "sync": "Синхронизация",
-            }
+                "notifications": "Уведомления", "schedules": "Графики", "profile": "Профиль",             }
         self.ui.pageTitle.setText(titles.get(name, name))
         nk = "shifts" if name == "shift_detail" else name
         for k, b in self.nav.items():
@@ -409,8 +453,7 @@ class AppShell(QWidget):
             "dashboard": "dashboard", "shifts": "shifts", "workers": "workers",
             "tickets": "tickets", "med": "med", "schedules": "schedules",
             "users": "users", "profile": "profile", "notifications": "notifications",
-            "sync": "sync",
-        }
+                    }
         for key, btn in getattr(self, "nav", {}).items():
             if key in label_map and hasattr(btn, "setText"):
                 try:
@@ -428,31 +471,6 @@ class AppShell(QWidget):
         except Exception:
             pass
 
-    def _page_sync(self):
-        """Очередь синхронизации (REC 1.9)."""
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.addWidget(lb(tr("sync_title"), 15, True))
-        rows = fetch_sync_queue(80)
-        if not rows:
-            lay.addWidget(lb(tr("sync_empty"), 12))
-        else:
-            table = QTableWidget(len(rows), 6)
-            table.setHorizontalHeaderLabels(["ID", "Entity", "Op", "Status", "Created", "Synced"])
-            table.horizontalHeader().setStretchLastSection(True)
-            for i, r in enumerate(rows):
-                table.setItem(i, 0, QTableWidgetItem(str(r["id"])))
-                table.setItem(i, 1, QTableWidgetItem(str(r.get("entity") or "")))
-                table.setItem(i, 2, QTableWidgetItem(str(r.get("operation") or "")))
-                table.setItem(i, 3, QTableWidgetItem(str(r.get("status") or "")))
-                table.setItem(i, 4, QTableWidgetItem(str(r.get("created") or "")))
-                table.setItem(i, 5, QTableWidgetItem(str(r.get("synced") or "")))
-            lay.addWidget(table)
-        btn = btn_dark("Обновить / Refresh", 32)
-        btn.clicked.connect(lambda: self._rebuild_page("sync"))
-        lay.addWidget(btn)
-        lay.addStretch(1)
-        return page
 
     def export_report(self):
         stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
@@ -645,7 +663,6 @@ class AppShell(QWidget):
             "dashboard": self._dash, "shifts": self._shifts, "workers": self._workers,
             "tickets": self._tickets, "med": self._med, "notifications": self._notif,
             "schedules": self._sched, "profile": self._profile, "users": self._users_page,
-            "sync": self._page_sync,
         }
         if name not in builders:
             return
@@ -1625,14 +1642,119 @@ class AppShell(QWidget):
         cl.addWidget(av, alignment=Qt.AlignCenter)
         cl.addWidget(lb(self.user.full_name, 15, True, align=Qt.AlignCenter))
         cl.addWidget(lb(f"{self.user.login} · {self.user.role_name}", 12, align=Qt.AlignCenter))
+        enabled, _sec = fetch_user_totp(self.user.id)
+        status_2fa = "2FA: включена" if enabled else "2FA: выключена"
+        cl.addWidget(lb(status_2fa, 11, align=Qt.AlignCenter))
         lay.addWidget(c)
-        for t in ["Личные данные", "Настройки уведомлений", "Безопасность"]:
+        for t in ["Личные данные", "Настройки уведомлений"]:
             b = QPushButton(t); b.setFixedHeight(40); b.setCursor(Qt.PointingHandCursor); _cls(b, "card")
             b.clicked.connect(lambda checked=False, x=t: QMessageBox.information(self, x, "Раздел в разработке."))
             lay.addWidget(b)
+        # Безопасность / 2FA
+        b_sec = QPushButton(tr("security")); b_sec.setFixedHeight(40)
+        b_sec.setCursor(Qt.PointingHandCursor); _cls(b_sec, "card")
+        b_sec.clicked.connect(self._dlg_security_2fa)
+        lay.addWidget(b_sec)
         lay.addStretch()
         out = btn_dark("Выйти из аккаунта", 40); out.clicked.connect(self.on_logout); lay.addWidget(out)
         return p
+
+    def _dlg_security_2fa(self):
+        """Настройка 2FA: Google Authenticator с 16-символьным ключом."""
+        enabled, secret = fetch_user_totp(self.user.id)
+        dlg = QDialog(self)
+        dlg.setWindowTitle(tr("totp_title"))
+        dlg.setMinimumWidth(420)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel(tr("totp_setup_hint")))
+
+        if enabled and secret:
+            lay.addWidget(QLabel(f"<b>{tr('totp_secret_label')}:</b>"))
+            sec_edit = QLineEdit(secret)
+            sec_edit.setReadOnly(True)
+            sec_edit.setEchoMode(QLineEdit.Normal)
+            lay.addWidget(sec_edit)
+            uri = get_totp_uri(secret, self.user.login)
+            uri_edit = QLineEdit(uri)
+            uri_edit.setReadOnly(True)
+            lay.addWidget(QLabel("otpauth URI:"))
+            lay.addWidget(uri_edit)
+            btn_dis = QPushButton(tr("totp_disable"))
+            btn_dis.clicked.connect(lambda: self._do_disable_totp(dlg))
+            lay.addWidget(btn_dis)
+        else:
+            # генерация нового 16-символьного секрета
+            new_secret = generate_totp_secret(16)
+            lay.addWidget(QLabel(f"<b>{tr('totp_secret_label')}:</b>"))
+            sec_edit = QLineEdit(new_secret)
+            sec_edit.setReadOnly(True)
+            lay.addWidget(sec_edit)
+            uri = get_totp_uri(new_secret, self.user.login)
+            uri_edit = QLineEdit(uri)
+            uri_edit.setReadOnly(True)
+            lay.addWidget(QLabel("otpauth URI:"))
+            lay.addWidget(uri_edit)
+            lay.addWidget(QLabel(tr("totp_confirm") + ":"))
+            code_edit = QLineEdit()
+            code_edit.setMaxLength(6)
+            code_edit.setPlaceholderText("000000")
+            lay.addWidget(code_edit)
+
+            def _confirm():
+                code = code_edit.text().strip()
+                if not verify_totp(new_secret, code):
+                    QMessageBox.warning(dlg, tr("totp_title"), tr("totp_invalid"))
+                    return
+                ok, msg = enable_user_totp(self.user.id, new_secret)
+                if ok:
+                    self.user.totp_enabled = True
+                    self.user.totp_secret = new_secret
+                    write_audit(self.user.id, "enable_2fa", "users", self.user.id)
+                    QMessageBox.information(dlg, tr("totp_title"), tr("totp_enabled_ok"))
+                    dlg.accept()
+                    self._rebuild_page("profile")
+                else:
+                    QMessageBox.warning(dlg, tr("error"), msg)
+
+            btn_en = QPushButton(tr("totp_enable"))
+            btn_en.clicked.connect(_confirm)
+            lay.addWidget(btn_en)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.button(QDialogButtonBox.Close).setText(tr("cancel"))
+        buttons.rejected.connect(dlg.reject)
+        buttons.accepted.connect(dlg.accept)
+        lay.addWidget(buttons)
+        dlg.exec()
+
+    def _do_disable_totp(self, parent_dlg):
+        # подтверждение текущим кодом
+        code_dlg = QDialog(parent_dlg)
+        code_dlg.setWindowTitle(tr("totp_title"))
+        fl = QFormLayout(code_dlg)
+        fl.addRow(QLabel(tr("totp_prompt")))
+        edit = QLineEdit(); edit.setMaxLength(6); edit.setPlaceholderText("000000")
+        fl.addRow("Код:", edit)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        fl.addRow(bb)
+        bb.accepted.connect(code_dlg.accept)
+        bb.rejected.connect(code_dlg.reject)
+        if code_dlg.exec() != QDialog.Accepted:
+            return
+        enabled, secret = fetch_user_totp(self.user.id)
+        if not secret or not verify_totp(secret, edit.text().strip()):
+            QMessageBox.warning(parent_dlg, tr("totp_title"), tr("totp_invalid"))
+            return
+        ok, msg = disable_user_totp(self.user.id)
+        if ok:
+            self.user.totp_enabled = False
+            self.user.totp_secret = None
+            write_audit(self.user.id, "disable_2fa", "users", self.user.id)
+            QMessageBox.information(parent_dlg, tr("totp_title"), tr("totp_disabled_ok"))
+            parent_dlg.accept()
+            self._rebuild_page("profile")
+        else:
+            QMessageBox.warning(parent_dlg, tr("error"), msg)
 
 
 
