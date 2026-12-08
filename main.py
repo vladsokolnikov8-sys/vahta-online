@@ -12,7 +12,8 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDateEdit, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QMessageBox, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
+    QMainWindow, QMessageBox, QPushButton, QStackedWidget, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from generated.ui_login import Ui_LoginWindow
@@ -34,9 +35,9 @@ from db import (
     fetch_med_for_vahrovik, fetch_med_stats, fetch_notifications, fetch_recent_shifts,
     fetch_schedules, fetch_shift_by_id, fetch_shifts_filtered, fetch_tickets,
     fetch_tickets_for_shift, fetch_users, fetch_vahroviki, fetch_vahroviki_filtered,
-    fetch_vahroviki_simple, import_vahroviki_csv, reset_user_password, resolve_vahrovik_id,
-    restore_vahrovik, set_user_blocked, soft_delete_vahrovik, update_shift_status,
-    update_vahrovik, write_audit, app_log,
+    fetch_vahroviki_simple, import_vahroviki_csv, import_vahroviki_rows,
+    reset_user_password, resolve_vahrovik_id, restore_vahrovik, set_user_blocked,
+    soft_delete_vahrovik, update_shift_status, update_vahrovik, write_audit, app_log,
 )
 from transport_api import (
     TRANSPORT_BUS, TRANSPORT_PLANE, TRANSPORT_TRAIN, clear_transport_cache,
@@ -517,68 +518,202 @@ class AppShell(QWidget):
             QMessageBox.warning(self, "Ошибка", msg)
 
     def _dlg_import_workers(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Импорт вахтовиков из CSV", "", "CSV (*.csv);;Все файлы (*)")
+        """Мастер импорта вахтовиков: CSV / Excel / JSON + сопоставление колонок + предпросмотр."""
+        path, selected = QFileDialog.getOpenFileName(
+            self,
+            "Импорт вахтовиков",
+            "",
+            "CSV (*.csv);;Excel (*.xlsx *.xls);;JSON (*.json);;Все файлы (*)",
+        )
         if not path:
             return
-        rows = []
+
+        raw_rows: list[dict] = []
+        headers: list[str] = []
+
         try:
-            with open(path, "r", encoding="utf-8-sig") as f:
-                sample = f.read(2048); f.seek(0)
+            low = path.lower()
+            if low.endswith((".xlsx", ".xls")):
                 try:
-                    dialect = csv.Sniffer().sniff(sample, delimiters=";,\t")
-                except csv.Error:
-                    dialect = csv.excel; dialect.delimiter = ";"
-                reader = csv.DictReader(f, dialect=dialect)
-                if not reader.fieldnames:
-                    QMessageBox.warning(self, "Импорт", "Файл пуст или без заголовков.")
+                    from openpyxl import load_workbook
+                except ImportError:
+                    QMessageBox.critical(
+                        self, "Импорт",
+                        "Для Excel нужен пакет:\npip install openpyxl"
+                    )
                     return
-                field_map = {}
-                for h in reader.fieldnames:
-                    hl = (h or "").strip().lower()
-                    if hl in ("full_name", "fio", "фио", "имя", "name"):
-                        field_map[h] = "full_name"
-                    elif hl in ("personnel_no", "tab_no", "таб", "табельный", "таб.№", "табельный номер"):
-                        field_map[h] = "personnel_no"
-                    elif hl in ("phone", "телефон", "тел"):
-                        field_map[h] = "phone"
-                    elif hl in ("email", "почта", "e-mail"):
-                        field_map[h] = "email"
-                    elif hl in ("status", "статус"):
-                        field_map[h] = "status"
-                required_ok = any(v == "full_name" for v in field_map.values()) and any(
-                    v == "personnel_no" for v in field_map.values())
-                if not required_ok:
-                    QMessageBox.warning(self, "Импорт",
-                        "В CSV должны быть колонки ФИО (full_name) и табельный номер (personnel_no).\n"
-                        f"Найдены: {', '.join(reader.fieldnames or [])}")
+                wb = load_workbook(path, read_only=True, data_only=True)
+                ws = wb.active
+                rows_iter = ws.iter_rows(values_only=True)
+                first = next(rows_iter, None)
+                if not first:
+                    QMessageBox.warning(self, "Импорт", "Файл пуст.")
                     return
-                for raw in reader:
-                    mapped = {}
-                    for k, v in raw.items():
-                        key = field_map.get(k)
-                        if key:
-                            mapped[key] = (v or "").strip()
-                    rows.append(mapped)
+                headers = [str(c).strip() if c is not None else f"col{i}" for i, c in enumerate(first)]
+                for row in rows_iter:
+                    if all(c is None or str(c).strip() == "" for c in row):
+                        continue
+                    raw_rows.append({
+                        headers[i]: ("" if c is None else str(c).strip())
+                        for i, c in enumerate(row) if i < len(headers)
+                    })
+                wb.close()
+
+            elif low.endswith(".json"):
+                import json as _json
+                with open(path, "r", encoding="utf-8") as f:
+                    data = _json.load(f)
+                if isinstance(data, dict):
+                    data = data.get("data") or data.get("items") or data.get("vahroviki") or [data]
+                if not isinstance(data, list) or not data:
+                    QMessageBox.warning(self, "Импорт", "JSON должен содержать список объектов.")
+                    return
+                raw_rows = [
+                    {k: ("" if v is None else str(v).strip()) for k, v in item.items()}
+                    for item in data if isinstance(item, dict)
+                ]
+                headers = list(raw_rows[0].keys()) if raw_rows else []
+
+            else:  # CSV
+                with open(path, "r", encoding="utf-8-sig") as f:
+                    sample = f.read(4096)
+                    f.seek(0)
+                    try:
+                        dialect = csv.Sniffer().sniff(sample, delimiters=";,\t")
+                    except csv.Error:
+                        dialect = csv.excel
+                        dialect.delimiter = ";"
+                    reader = csv.DictReader(f, dialect=dialect)
+                    if not reader.fieldnames:
+                        QMessageBox.warning(self, "Импорт", "CSV пуст или без заголовков.")
+                        return
+                    headers = [h.strip() for h in reader.fieldnames]
+                    for raw in reader:
+                        raw_rows.append({k: (v or "").strip() for k, v in raw.items()})
+
         except Exception as e:
             QMessageBox.critical(self, "Импорт", f"Ошибка чтения файла:\n{e}")
             return
-        if not rows:
+
+        if not raw_rows:
             QMessageBox.warning(self, "Импорт", "Нет строк для импорта.")
             return
-        preview = "\n".join(f"{r.get('full_name', '?')} · №{r.get('personnel_no', '?')}" for r in rows[:8])
-        more = f"\n… ещё {len(rows) - 8}" if len(rows) > 8 else ""
-        reply = QMessageBox.question(self, "Импорт CSV",
-            f"Найдено строк: {len(rows)}\n\n{preview}{more}\n\nИмпортировать?",
-            QMessageBox.Yes | QMessageBox.No)
+
+        # --- Диалог сопоставления колонок ---
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Сопоставление колонок")
+        dlg.setMinimumWidth(560)
+        dlg.setMinimumHeight(440)
+        layout = QVBoxLayout(dlg)
+
+        fname = path.replace("\\", "/").split("/")[-1]
+        layout.addWidget(QLabel(f"<b>Файл:</b> {fname}  ·  строк: {len(raw_rows)}"))
+
+        # Предпросмотр
+        preview_table = QTableWidget(min(5, len(raw_rows)), len(headers))
+        preview_table.setHorizontalHeaderLabels(headers)
+        preview_table.horizontalHeader().setStretchLastSection(True)
+        for r, row in enumerate(raw_rows[:5]):
+            for c, h in enumerate(headers):
+                preview_table.setItem(r, c, QTableWidgetItem(str(row.get(h, ""))[:50]))
+        preview_table.setMaximumHeight(170)
+        layout.addWidget(QLabel("Предпросмотр (первые 5 строк):"))
+        layout.addWidget(preview_table)
+
+        layout.addWidget(QLabel("<b>Сопоставьте колонки файла с полями БД:</b>"))
+        form = QFormLayout()
+        target_fields = [
+            ("full_name", "ФИО *"),
+            ("personnel_no", "Табельный № *"),
+            ("phone", "Телефон"),
+            ("email", "Email"),
+            ("status", "Статус (active/vacation/fired)"),
+        ]
+        combos: dict[str, QComboBox] = {}
+        auto_map = {
+            "full_name": ("full_name", "fio", "фио", "имя", "name", "ф.и.о."),
+            "personnel_no": ("personnel_no", "tab_no", "таб", "табельный", "таб.№", "табельный номер", "номер"),
+            "phone": ("phone", "телефон", "тел", "mobile"),
+            "email": ("email", "почта", "e-mail", "mail"),
+            "status": ("status", "статус", "state"),
+        }
+
+        for key, label in target_fields:
+            cb = QComboBox()
+            cb.addItem("— не использовать —", "")
+            for h in headers:
+                cb.addItem(h, h)
+            for i, h in enumerate(headers):
+                hl = h.lower().strip()
+                if any(a in hl for a in auto_map.get(key, ())):
+                    cb.setCurrentIndex(i + 1)
+                    break
+            combos[key] = cb
+            form.addRow(label, cb)
+
+        layout.addLayout(form)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.button(QDialogButtonBox.Ok).setText("Далее")
+        btns.button(QDialogButtonBox.Cancel).setText("Отмена")
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        layout.addWidget(btns)
+
+        if dlg.exec() != QDialog.Accepted:
+            return
+
+        mapping = {key: cb.currentData() for key, cb in combos.items()}
+        if not mapping.get("full_name") or not mapping.get("personnel_no"):
+            QMessageBox.warning(self, "Импорт", "Обязательно сопоставьте ФИО и табельный номер.")
+            return
+
+        clean_rows = []
+        for raw in raw_rows:
+            clean = {}
+            for target, src in mapping.items():
+                if src:
+                    clean[target] = raw.get(src, "").strip()
+            clean_rows.append(clean)
+
+        preview_txt = "\n".join(
+            f"{r.get('full_name', '?')} · №{r.get('personnel_no', '?')}" for r in clean_rows[:8]
+        )
+        more = f"\n… ещё {len(clean_rows) - 8}" if len(clean_rows) > 8 else ""
+        reply = QMessageBox.question(
+            self,
+            "Подтверждение импорта",
+            f"Будет обработано строк: {len(clean_rows)}\n\n{preview_txt}{more}\n\nПродолжить?",
+            QMessageBox.Yes | QMessageBox.No,
+        )
         if reply != QMessageBox.Yes:
             return
-        ok_c, err_c, msgs = import_vahroviki_csv(rows)
-        write_audit(self.user.id, "import_csv", "vahroviki", None, new_value={"ok": ok_c, "errors": err_c, "file": path})
-        detail = "\n".join(msgs[:10])
-        if len(msgs) > 10:
-            detail += f"\n… ещё {len(msgs) - 10} ошибок"
-        QMessageBox.information(self, "Импорт завершён", f"Успешно: {ok_c}\nОшибок: {err_c}\n\n{detail}")
-        self._rebuild_page("workers"); self._rebuild_page("dashboard")
+
+        ok_c, err_c, msgs = import_vahroviki_rows(clean_rows, user_id=self.user.id)
+        write_audit(
+            self.user.id,
+            "import_csv",
+            "vahroviki",
+            None,
+            new_value={
+                "ok": ok_c,
+                "errors": err_c,
+                "file": path,
+                "format": path.split(".")[-1].lower(),
+            },
+        )
+
+        detail = "\n".join(msgs[:15])
+        if len(msgs) > 15:
+            detail += f"\n… ещё {len(msgs) - 15} сообщений"
+
+        QMessageBox.information(
+            self,
+            "Импорт завершён",
+            f"Успешно: {ok_c}\nОшибок: {err_c}\n\n{detail}",
+        )
+        self._rebuild_page("workers")
+        self._rebuild_page("dashboard")
 
     def _dlg_add_shift(self):
         workers = fetch_vahroviki_simple()
