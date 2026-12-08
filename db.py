@@ -1336,3 +1336,294 @@ def fetch_user_totp(user_id: int) -> tuple[bool, Optional[str]]:
         return bool(row.get("totp_enabled")), row.get("totp_secret")
     except Exception:
         return False, None
+
+
+# ---------------------------------------------------------------------------
+# Резервное копирование БД
+# ---------------------------------------------------------------------------
+
+_BACKUP_DIR = _Path(__file__).resolve().parent / "backups"
+_BACKUP_TABLES = (
+    "roles",
+    "permissions",
+    "role_permissions",
+    "users",
+    "locations",
+    "cities",
+    "vahroviki",
+    "schedules",
+    "shifts",
+    "shift_schedule",
+    "tickets",
+    "med_checks",
+    "notifications",
+    "audit_log",
+    "api_cache",
+    "app_settings",
+    "sync_queue",
+    "schema_migrations",
+    "backups",
+)
+
+
+def _sql_literal(value: Any) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, (bytes, bytearray)):
+        return "0x" + value.hex()
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, datetime):
+        return "'" + value.strftime("%Y-%m-%d %H:%M:%S") + "'"
+    if isinstance(value, date):
+        return "'" + value.strftime("%Y-%m-%d") + "'"
+    s = str(value).replace("\\", "\\\\").replace("'", "\\'")
+    return "'" + s + "'"
+
+
+def create_full_backup(note: str = "") -> tuple[bool, str, Optional[dict]]:
+    """
+    Полный SQL-дамп основных таблиц в backups/backup_YYYYMMDD_HHMMSS.sql.
+    Регистрирует запись в таблице backups, проверяет файл.
+    Возвращает (ok, message, info_dict).
+    """
+    _BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"backup_{stamp}.sql"
+    path = _BACKUP_DIR / filename
+    lines: list[str] = [
+        "-- Vahta Online full backup",
+        f"-- created_at: {datetime.now().isoformat(sep=' ', timespec='seconds')}",
+        f"-- note: {note or '-'}",
+        "SET NAMES utf8mb4;",
+        "SET FOREIGN_KEY_CHECKS=0;",
+        "",
+    ]
+    tables_ok = 0
+    rows_total = 0
+    try:
+        conn = get_connection(autocommit=True)
+        try:
+            with conn.cursor() as cur:
+                for table in _BACKUP_TABLES:
+                    try:
+                        cur.execute(f"SHOW CREATE TABLE `{table}`")
+                        row = cur.fetchone()
+                        if not row:
+                            continue
+                        # DictCursor: keys Table / Create Table
+                        create_sql = row.get("Create Table") or list(row.values())[1]
+                        lines.append(f"-- table `{table}`")
+                        lines.append(f"DROP TABLE IF EXISTS `{table}`;")
+                        lines.append(create_sql + ";")
+                        lines.append("")
+                        cur.execute(f"SELECT * FROM `{table}`")
+                        data = cur.fetchall() or []
+                        if data:
+                            cols = list(data[0].keys())
+                            col_list = ", ".join(f"`{c}`" for c in cols)
+                            for r in data:
+                                vals = ", ".join(_sql_literal(r[c]) for c in cols)
+                                lines.append(
+                                    f"INSERT INTO `{table}` ({col_list}) VALUES ({vals});"
+                                )
+                                rows_total += 1
+                            lines.append("")
+                        tables_ok += 1
+                    except Exception as te:
+                        lines.append(f"-- skip `{table}`: {te}")
+                        lines.append("")
+        finally:
+            conn.close()
+
+        lines.append("SET FOREIGN_KEY_CHECKS=1;")
+        content = "\n".join(lines) + "\n"
+        path.write_text(content, encoding="utf-8")
+        size = path.stat().st_size
+
+        verified = size > 100 and tables_ok > 0
+        backup_id = None
+        try:
+            with db_cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO backups (path, size_bytes, kind, verified)
+                    VALUES (%s, %s, 'full', %s)
+                    """,
+                    (str(path), size, 1 if verified else 0),
+                )
+                backup_id = int(cur.lastrowid)
+        except Exception as e:
+            app_log("warning", "backup register failed", error=str(e))
+
+        info = {
+            "id": backup_id,
+            "path": str(path),
+            "filename": filename,
+            "size_bytes": size,
+            "tables": tables_ok,
+            "rows": rows_total,
+            "verified": verified,
+            "kind": "full",
+        }
+        app_log("info", "create_full_backup", **{k: v for k, v in info.items() if k != "path"})
+        msg = (
+            f"Бэкап создан: {filename}\n"
+            f"Таблиц: {tables_ok}, строк: {rows_total}, размер: {size} байт\n"
+            f"Проверка: {'OK' if verified else 'файл подозрительно мал'}"
+        )
+        return True, msg, info
+    except Exception as e:
+        app_log("error", "create_full_backup", error=str(e))
+        return False, str(e), None
+
+
+def fetch_backups(limit: int = 50) -> list[dict]:
+    """Список резервных копий из таблицы backups."""
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, path, size_bytes, kind, created_at, verified
+                FROM backups
+                ORDER BY created_at DESC
+                LIMIT %s
+                """,
+                (limit,),
+            )
+            rows = cur.fetchall() or []
+        out = []
+        for r in rows:
+            p = r.get("path") or ""
+            exists = _Path(p).is_file() if p else False
+            size = r.get("size_bytes")
+            if size is None and exists:
+                try:
+                    size = _Path(p).stat().st_size
+                except Exception:
+                    size = None
+            created = r.get("created_at")
+            out.append({
+                "id": r["id"],
+                "path": p,
+                "filename": _Path(p).name if p else "",
+                "size_bytes": size,
+                "size_hr": _fmt_size(size),
+                "kind": r.get("kind") or "full",
+                "created": created.strftime("%d.%m.%Y %H:%M:%S") if hasattr(created, "strftime") else str(created or ""),
+                "verified": bool(r.get("verified")),
+                "file_exists": exists,
+            })
+        return out
+    except Exception as e:
+        app_log("error", "fetch_backups", error=str(e))
+        return []
+
+
+def _fmt_size(n: Optional[int]) -> str:
+    if n is None:
+        return "—"
+    n = int(n)
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if n < 1024 or unit == "ГБ":
+            return f"{n:.0f} {unit}" if unit == "Б" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} ГБ"
+
+
+def verify_backup(backup_id: int) -> tuple[bool, str]:
+    """Проверить, что файл бэкапа существует и похож на SQL-дамп."""
+    try:
+        with db_cursor() as cur:
+            cur.execute("SELECT id, path, size_bytes FROM backups WHERE id = %s", (backup_id,))
+            row = cur.fetchone()
+        if not row:
+            return False, "Запись бэкапа не найдена"
+        p = _Path(row["path"])
+        if not p.is_file():
+            cur_ok = False
+            try:
+                with db_cursor() as cur:
+                    cur.execute("UPDATE backups SET verified = 0 WHERE id = %s", (backup_id,))
+            except Exception:
+                pass
+            return False, f"Файл не найден:\n{p}"
+        size = p.stat().st_size
+        text_head = p.read_text(encoding="utf-8", errors="replace")[:2000]
+        ok = size > 100 and ("CREATE TABLE" in text_head or "INSERT INTO" in text_head or "Vahta Online" in text_head)
+        with db_cursor() as cur:
+            cur.execute(
+                "UPDATE backups SET verified = %s, size_bytes = %s WHERE id = %s",
+                (1 if ok else 0, size, backup_id),
+            )
+        if ok:
+            return True, f"Проверка OK\nФайл: {p.name}\nРазмер: {_fmt_size(size)}"
+        return False, f"Файл есть, но содержимое не похоже на дамп\nРазмер: {_fmt_size(size)}"
+    except Exception as e:
+        return False, str(e)
+
+
+def restore_backup(backup_id: int) -> tuple[bool, str]:
+    """
+    Восстановить БД из SQL-файла бэкапа.
+    Внимание: перезаписывает таблицы из дампа.
+    """
+    try:
+        with db_cursor() as cur:
+            cur.execute("SELECT id, path FROM backups WHERE id = %s", (backup_id,))
+            row = cur.fetchone()
+        if not row:
+            return False, "Запись бэкапа не найдена"
+        p = _Path(row["path"])
+        if not p.is_file():
+            return False, f"Файл не найден:\n{p}"
+        sql_text = p.read_text(encoding="utf-8")
+        # Разбиваем на statements по ; с учётом простых случаев
+        statements: list[str] = []
+        buf: list[str] = []
+        for line in sql_text.splitlines():
+            s = line.strip()
+            if not s or s.startswith("--"):
+                continue
+            buf.append(line)
+            if s.endswith(";"):
+                statements.append("\n".join(buf))
+                buf = []
+        if buf:
+            statements.append("\n".join(buf))
+
+        conn = get_connection(autocommit=False)
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SET FOREIGN_KEY_CHECKS=0")
+                executed = 0
+                for stmt in statements:
+                    st = stmt.strip().rstrip(";")
+                    if not st:
+                        continue
+                    try:
+                        cur.execute(st)
+                        executed += 1
+                    except Exception as se:
+                        # пропускаем отдельные ошибки индексов/дубликатов при повторном применении
+                        app_log("warning", "restore stmt", error=str(se), preview=st[:80])
+                cur.execute("SET FOREIGN_KEY_CHECKS=1")
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            raise e
+        finally:
+            conn.close()
+
+        app_log("info", "restore_backup", id=backup_id, statements=executed)
+        return True, f"Восстановление выполнено\nФайл: {p.name}\nSQL-операций: {executed}"
+    except Exception as e:
+        app_log("error", "restore_backup", error=str(e))
+        return False, str(e)
+
+
+def get_backup_dir() -> str:
+    _BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    return str(_BACKUP_DIR)
