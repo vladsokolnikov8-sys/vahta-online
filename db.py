@@ -1338,6 +1338,152 @@ def fetch_user_totp(user_id: int) -> tuple[bool, Optional[str]]:
         return False, None
 
 
+
+
+# ---------------------------------------------------------------------------
+# Настройки приложения (app_settings) + автобэкап
+# ---------------------------------------------------------------------------
+
+_DEFAULT_BACKUP_AUTO = {
+    "enabled": False,
+    "interval_hours": 24,
+    "keep_last": 10,
+    "last_run_at": None,
+}
+
+
+def get_setting(key: str, default: Any = None) -> Any:
+    try:
+        with db_cursor() as cur:
+            cur.execute("SELECT `value` FROM app_settings WHERE `key` = %s", (key,))
+            row = cur.fetchone()
+        if not row:
+            return default
+        val = row.get("value")
+        if isinstance(val, (dict, list)):
+            return val
+        if isinstance(val, str):
+            try:
+                return json.loads(val)
+            except Exception:
+                return val
+        return val
+    except Exception as e:
+        app_log("warning", "get_setting", key=key, error=str(e))
+        return default
+
+
+def set_setting(key: str, value: Any) -> tuple[bool, str]:
+    try:
+        payload = json.dumps(value, ensure_ascii=False, default=str)
+        with db_cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO app_settings (`key`, `value`) VALUES (%s, CAST(%s AS JSON))
+                ON DUPLICATE KEY UPDATE `value` = CAST(%s AS JSON)
+                """,
+                (key, payload, payload),
+            )
+        return True, "OK"
+    except Exception as e:
+        # fallback: store as JSON string without CAST if server differs
+        try:
+            with db_cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO app_settings (`key`, `value`) VALUES (%s, %s)
+                    ON DUPLICATE KEY UPDATE `value` = %s
+                    """,
+                    (key, payload, payload),
+                )
+            return True, "OK"
+        except Exception as e2:
+            return False, str(e2)
+
+
+def get_backup_auto_settings() -> dict:
+    cfg = get_setting("backup_auto", None)
+    if not isinstance(cfg, dict):
+        return dict(_DEFAULT_BACKUP_AUTO)
+    out = dict(_DEFAULT_BACKUP_AUTO)
+    out.update({k: cfg[k] for k in out.keys() if k in cfg})
+    try:
+        out["interval_hours"] = max(1, int(out.get("interval_hours") or 24))
+    except Exception:
+        out["interval_hours"] = 24
+    try:
+        out["keep_last"] = max(1, int(out.get("keep_last") or 10))
+    except Exception:
+        out["keep_last"] = 10
+    out["enabled"] = bool(out.get("enabled"))
+    return out
+
+
+def save_backup_auto_settings(cfg: dict) -> tuple[bool, str]:
+    cur = get_backup_auto_settings()
+    cur.update(cfg or {})
+    return set_setting("backup_auto", cur)
+
+
+def prune_old_backups(keep_last: int = 10) -> int:
+    """Удалить старые файлы бэкапов, оставив keep_last самых новых записей."""
+    keep_last = max(1, int(keep_last))
+    removed = 0
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                "SELECT id, path FROM backups ORDER BY created_at DESC"
+            )
+            rows = cur.fetchall() or []
+        for r in rows[keep_last:]:
+            p = _Path(r.get("path") or "")
+            try:
+                if p.is_file():
+                    p.unlink()
+            except Exception:
+                pass
+            try:
+                with db_cursor() as cur:
+                    cur.execute("DELETE FROM backups WHERE id = %s", (r["id"],))
+                removed += 1
+            except Exception:
+                pass
+        if removed:
+            app_log("info", "prune_old_backups", removed=removed, keep=keep_last)
+    except Exception as e:
+        app_log("warning", "prune_old_backups", error=str(e))
+    return removed
+
+
+def run_scheduled_backup() -> tuple[bool, str, Optional[dict]]:
+    """Создать автобэкап и обновить last_run_at / prune."""
+    ok, msg, info = create_full_backup(note="auto")
+    cfg = get_backup_auto_settings()
+    cfg["last_run_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    save_backup_auto_settings(cfg)
+    if ok:
+        prune_old_backups(cfg.get("keep_last", 10))
+    return ok, msg, info
+
+
+def should_run_auto_backup() -> bool:
+    """Нужно ли запускать автобэкап сейчас (по interval_hours)."""
+    cfg = get_backup_auto_settings()
+    if not cfg.get("enabled"):
+        return False
+    last = cfg.get("last_run_at")
+    if not last:
+        return True
+    try:
+        if isinstance(last, datetime):
+            last_dt = last
+        else:
+            last_dt = datetime.strptime(str(last)[:19], "%Y-%m-%d %H:%M:%S")
+        hours = int(cfg.get("interval_hours") or 24)
+        return (datetime.now() - last_dt).total_seconds() >= hours * 3600
+    except Exception:
+        return True
+
 # ---------------------------------------------------------------------------
 # Резервное копирование БД
 # ---------------------------------------------------------------------------
