@@ -41,6 +41,7 @@ from db import (
     soft_delete_vahrovik, update_shift_status, update_vahrovik, write_audit, app_log,
     generate_totp_secret, verify_totp, get_totp_uri, enable_user_totp,
     disable_user_totp, fetch_user_totp,
+    create_full_backup, fetch_backups, verify_backup, restore_backup, get_backup_dir,
 )
 from transport_api import (
     TRANSPORT_BUS, TRANSPORT_PLANE, TRANSPORT_TRAIN, clear_transport_cache,
@@ -99,6 +100,12 @@ _I18N = {
         "totp_enabled_ok": "2FA успешно включена",
         "totp_disabled_ok": "2FA отключена",
         "security": "Безопасность",
+        "backups": "Резервные копии",
+        "backup_create": "Создать бэкап",
+        "backup_verify": "Проверить",
+        "backup_restore": "Восстановить",
+        "backup_empty": "Бэкапов пока нет",
+        "backup_dir": "Папка бэкапов",
     },
     "en": {
         "app_title": "Shift Online",
@@ -142,6 +149,12 @@ _I18N = {
         "totp_enabled_ok": "2FA enabled successfully",
         "totp_disabled_ok": "2FA disabled",
         "security": "Security",
+        "backups": "Backups",
+        "backup_create": "Create backup",
+        "backup_verify": "Verify",
+        "backup_restore": "Restore",
+        "backup_empty": "No backups yet",
+        "backup_dir": "Backups folder",
     },
 }
 
@@ -309,7 +322,7 @@ class LoginPage(QWidget):
 
 
 class AppShell(QWidget):
-    ADMIN_ONLY = ("workers", "schedules", "users")
+    ADMIN_ONLY = ("workers", "schedules", "users", "backups")
 
     def __init__(self, on_logout, user: AuthUser):
         super().__init__()
@@ -401,12 +414,18 @@ class AppShell(QWidget):
         self.pages["profile"] = self._profile()
         if self.user.is_admin:
             self.pages["users"] = self._users_page()
+            self.pages["backups"] = self._page_backups()
             btn_users = QPushButton("Пользователи")
             btn_users.setCursor(Qt.PointingHandCursor)
             btn_users.clicked.connect(lambda: self.go("users"))
             self.nav["users"] = btn_users
             lay = self.ui.sideLayout
             lay.insertWidget(lay.count() - 1, btn_users)
+            btn_backups = QPushButton(tr("backups"))
+            btn_backups.setCursor(Qt.PointingHandCursor)
+            btn_backups.clicked.connect(lambda: self.go("backups"))
+            self.nav["backups"] = btn_backups
+            lay.insertWidget(lay.count() - 1, btn_backups)
         for w in self.pages.values():
             self.ui.stack.addWidget(w)
 
@@ -422,7 +441,7 @@ class AppShell(QWidget):
                 "dashboard": "Дашборд", "shifts": "Смены", "shift_detail": "Детали смены",
                 "workers": "Вахтовики", "tickets": "Билеты", "med": "Медосмотры",
                 "notifications": "Уведомления", "schedules": "Графики",
-                "profile": "Профиль", "users": "Пользователи",             }
+                "profile": "Профиль", "users": "Пользователи", "backups": "Резервные копии",             }
         else:
             titles = {
                 "dashboard": "Мой кабинет", "shifts": "Мои смены", "shift_detail": "Моя смена",
@@ -662,7 +681,7 @@ class AppShell(QWidget):
         builders = {
             "dashboard": self._dash, "shifts": self._shifts, "workers": self._workers,
             "tickets": self._tickets, "med": self._med, "notifications": self._notif,
-            "schedules": self._sched, "profile": self._profile, "users": self._users_page,
+            "schedules": self._sched, "profile": self._profile, "users": self._users_page, "backups": self._page_backups,
         }
         if name not in builders:
             return
@@ -1162,7 +1181,8 @@ class AppShell(QWidget):
             b2 = btn_dark("+ Вахтовик", 32); b2.clicked.connect(self._dlg_add_worker)
             b3 = btn_dark("Импорт CSV", 32); b3.clicked.connect(self._dlg_import_workers)
             b4 = btn_dark("Очистить кеш API", 32); b4.clicked.connect(self._clear_cache)
-            for b in (b1, b2, b3, b4): actions.addWidget(b)
+            b5 = btn_dark(tr("backup_create"), 32); b5.clicked.connect(self._do_create_backup)
+            for b in (b1, b2, b3, b4, b5): actions.addWidget(b)
             actions.addStretch(); lay.addLayout(actions)
         return p
 
@@ -1630,6 +1650,127 @@ class AppShell(QWidget):
             QMessageBox.information(self, "Пароль", msg)
         else:
             QMessageBox.warning(self, "Ошибка", msg)
+
+
+    def _page_backups(self):
+        """Резервные копии БД (admin)."""
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(10)
+        lay.addWidget(lb(tr("backups"), 15, True))
+        lay.addWidget(lb(f"{tr('backup_dir')}: {get_backup_dir()}", 11))
+
+        rows = fetch_backups(80)
+        if not rows:
+            lay.addWidget(lb(tr("backup_empty"), 12))
+        else:
+            table = QTableWidget(len(rows), 7)
+            table.setHorizontalHeaderLabels(
+                ["ID", "Файл", "Размер", "Тип", "Создан", "Проверен", "Файл на диске"]
+            )
+            table.horizontalHeader().setStretchLastSection(True)
+            table.setSelectionBehavior(QTableWidget.SelectRows)
+            table.setSelectionMode(QTableWidget.SingleSelection)
+            for i, r in enumerate(rows):
+                table.setItem(i, 0, QTableWidgetItem(str(r["id"])))
+                table.setItem(i, 1, QTableWidgetItem(r.get("filename") or r.get("path") or ""))
+                table.setItem(i, 2, QTableWidgetItem(r.get("size_hr") or "—"))
+                table.setItem(i, 3, QTableWidgetItem(str(r.get("kind") or "full")))
+                table.setItem(i, 4, QTableWidgetItem(str(r.get("created") or "")))
+                table.setItem(i, 5, QTableWidgetItem("да" if r.get("verified") else "нет"))
+                table.setItem(i, 6, QTableWidgetItem("есть" if r.get("file_exists") else "нет"))
+            lay.addWidget(table)
+            self._backups_table = table
+
+        btns = QHBoxLayout()
+        b_create = btn_dark(tr("backup_create"), 32)
+        b_create.clicked.connect(self._do_create_backup)
+        b_verify = btn_dark(tr("backup_verify"), 32)
+        b_verify.clicked.connect(self._do_verify_backup)
+        b_restore = btn_dark(tr("backup_restore"), 32)
+        b_restore.clicked.connect(self._do_restore_backup)
+        b_refresh = btn_dark("Обновить", 32)
+        b_refresh.clicked.connect(lambda: self._rebuild_page("backups"))
+        btns.addWidget(b_create)
+        btns.addWidget(b_verify)
+        btns.addWidget(b_restore)
+        btns.addWidget(b_refresh)
+        btns.addStretch()
+        lay.addLayout(btns)
+        lay.addStretch(1)
+        return page
+
+    def _selected_backup_id(self) -> Optional[int]:
+        table = getattr(self, "_backups_table", None)
+        if table is None:
+            return None
+        rows = table.selectionModel().selectedRows()
+        if not rows:
+            # fallback: current row
+            r = table.currentRow()
+            if r < 0:
+                return None
+            item = table.item(r, 0)
+        else:
+            item = table.item(rows[0].row(), 0)
+        if item is None:
+            return None
+        try:
+            return int(item.text())
+        except ValueError:
+            return None
+
+    def _do_create_backup(self):
+        if not self.user.is_admin:
+            return
+        ok, msg, info = create_full_backup(note=f"user={self.user.login}")
+        if ok:
+            write_audit(
+                self.user.id, "backup", "backups",
+                (info or {}).get("id"),
+                new_value=info,
+            )
+            QMessageBox.information(self, tr("backups"), msg)
+            if "backups" in self.pages:
+                self._rebuild_page("backups")
+        else:
+            QMessageBox.warning(self, tr("backups"), msg)
+
+    def _do_verify_backup(self):
+        bid = self._selected_backup_id()
+        if bid is None:
+            QMessageBox.information(self, tr("backups"), "Выберите бэкап в таблице.")
+            return
+        ok, msg = verify_backup(bid)
+        write_audit(self.user.id, "backup_verify", "backups", bid, new_value={"ok": ok})
+        if ok:
+            QMessageBox.information(self, tr("backups"), msg)
+        else:
+            QMessageBox.warning(self, tr("backups"), msg)
+        self._rebuild_page("backups")
+
+    def _do_restore_backup(self):
+        bid = self._selected_backup_id()
+        if bid is None:
+            QMessageBox.information(self, tr("backups"), "Выберите бэкап в таблице.")
+            return
+        reply = QMessageBox.warning(
+            self,
+            tr("backup_restore"),
+            "Восстановление перезапишет данные в БД из выбранного файла.\n"
+            "Рекомендуется сначала создать новый бэкап.\n\nПродолжить?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        ok, msg = restore_backup(bid)
+        write_audit(self.user.id, "backup_restore", "backups", bid, new_value={"ok": ok})
+        if ok:
+            QMessageBox.information(self, tr("backups"), msg)
+        else:
+            QMessageBox.warning(self, tr("backups"), msg)
 
     def _profile(self):
         p = QWidget(); ui = Ui_ProfilePage(); ui.setupUi(p)
