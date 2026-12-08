@@ -1259,5 +1259,40 @@ def fetch_deleted_vahroviki(limit: int = 50) -> list[dict]:
         return []
 
 
+
+def fetch_sync_queue(limit: int = 50) -> list[dict]:
+    """Очередь синхронизации (offline / pending changes)."""
+    try:
+        with db_cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, entity, entity_id, operation, payload, status,
+                       created_at, synced_at
+                FROM sync_queue
+                ORDER BY created_at DESC
+                LIMIT %s
+                """,
+                (limit,),
+            )
+            rows = cur.fetchall() or []
+        out = []
+        for r in rows:
+            created = r.get("created_at")
+            synced = r.get("synced_at")
+            out.append({
+                "id": r["id"],
+                "entity": r.get("entity") or "",
+                "entity_id": r.get("entity_id"),
+                "operation": r.get("operation") or "",
+                "status": r.get("status") or "pending",
+                "payload": r.get("payload"),
+                "created": created.strftime("%d.%m.%Y %H:%M") if hasattr(created, "strftime") else str(created or ""),
+                "synced": synced.strftime("%d.%m.%Y %H:%M") if hasattr(synced, "strftime") and synced else "—",
+            })
+        return out
+    except Exception:
+        return []
+
+
 def export_audit_rows(limit: int = 500) -> list[dict]:
     return fetch_audit_log(limit=limit)
