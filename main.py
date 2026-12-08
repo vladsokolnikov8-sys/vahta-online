@@ -42,6 +42,8 @@ from db import (
     generate_totp_secret, verify_totp, get_totp_uri, enable_user_totp,
     disable_user_totp, fetch_user_totp,
     create_full_backup, fetch_backups, verify_backup, restore_backup, get_backup_dir,
+    get_backup_auto_settings, save_backup_auto_settings, run_scheduled_backup,
+    should_run_auto_backup, prune_old_backups,
 )
 from transport_api import (
     TRANSPORT_BUS, TRANSPORT_PLANE, TRANSPORT_TRAIN, clear_transport_cache,
@@ -379,8 +381,11 @@ class AppShell(QWidget):
         self._filter_include_deleted = False
 
         self.pages = {}
+        self._backup_timer = None
         self._build()
         self.go("dashboard")
+        if self.user.is_admin:
+            self._start_auto_backup_timer()
 
     def _focus_search(self):
         if self._search_edit is not None:
@@ -1652,8 +1657,44 @@ class AppShell(QWidget):
             QMessageBox.warning(self, "Ошибка", msg)
 
 
+    def _start_auto_backup_timer(self):
+        """Таймер автобэкапа: проверка каждые 5 минут, пока открыт сеанс admin."""
+        if self._backup_timer is not None:
+            try:
+                self._backup_timer.stop()
+            except Exception:
+                pass
+        self._backup_timer = QTimer(self)
+        self._backup_timer.setInterval(5 * 60 * 1000)  # 5 мин
+        self._backup_timer.timeout.connect(self._on_auto_backup_tick)
+        self._backup_timer.start()
+        # сразу проверить при входе
+        QTimer.singleShot(3000, self._on_auto_backup_tick)
+
+    def _on_auto_backup_tick(self):
+        if not self.user.is_admin:
+            return
+        try:
+            if not should_run_auto_backup():
+                return
+            ok, msg, info = run_scheduled_backup()
+            if ok:
+                write_audit(
+                    self.user.id, "backup_auto", "backups",
+                    (info or {}).get("id"),
+                    new_value=info,
+                )
+                app_log("info", "auto_backup_ok", file=(info or {}).get("filename"))
+                toast(self, tr("backup_auto"), f"Автобэкап: {(info or {}).get('filename', 'OK')}", 4000)
+                if getattr(self, "_current_page", "") == "backups":
+                    self._rebuild_page("backups")
+            else:
+                app_log("error", "auto_backup_fail", error=msg)
+        except Exception as e:
+            app_log("error", "auto_backup_tick", error=str(e))
+
     def _page_backups(self):
-        """Резервные копии БД (admin)."""
+        """Резервные копии БД + расписание автобэкапа (admin)."""
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(14, 12, 14, 12)
@@ -1661,9 +1702,67 @@ class AppShell(QWidget):
         lay.addWidget(lb(tr("backups"), 15, True))
         lay.addWidget(lb(f"{tr('backup_dir')}: {get_backup_dir()}", 11))
 
+        # --- расписание ---
+        cfg = get_backup_auto_settings()
+        sched = card()
+        sl = QVBoxLayout(sched)
+        sl.setContentsMargins(12, 10, 12, 10)
+        sl.addWidget(lb(tr("backup_auto"), 13, True))
+
+        from PySide6.QtWidgets import QCheckBox, QSpinBox
+
+        chk = QCheckBox(tr("backup_auto_on"))
+        chk.setChecked(bool(cfg.get("enabled")))
+        sl.addWidget(chk)
+
+        row1 = QHBoxLayout()
+        row1.addWidget(QLabel(tr("backup_interval") + ":"))
+        sp_int = QSpinBox()
+        sp_int.setRange(1, 168)
+        sp_int.setValue(int(cfg.get("interval_hours") or 24))
+        sp_int.setSuffix(" " + tr("backup_hours"))
+        row1.addWidget(sp_int)
+        row1.addWidget(QLabel(tr("backup_keep") + ":"))
+        sp_keep = QSpinBox()
+        sp_keep.setRange(1, 100)
+        sp_keep.setValue(int(cfg.get("keep_last") or 10))
+        row1.addWidget(sp_keep)
+        row1.addStretch()
+        sl.addLayout(row1)
+
+        last = cfg.get("last_run_at") or "—"
+        lbl_last = lb(f"{tr('backup_last_run')}: {last}", 11)
+        sl.addWidget(lbl_last)
+
+        def _save_sched():
+            new_cfg = {
+                "enabled": chk.isChecked(),
+                "interval_hours": sp_int.value(),
+                "keep_last": sp_keep.value(),
+                "last_run_at": cfg.get("last_run_at"),
+            }
+            ok, msg = save_backup_auto_settings(new_cfg)
+            if ok:
+                write_audit(self.user.id, "backup_schedule", "app_settings", None, new_value=new_cfg)
+                # перезапуск таймера
+                self._start_auto_backup_timer()
+                # если включили и давно не было — можно сразу
+                if new_cfg["enabled"] and should_run_auto_backup():
+                    self._on_auto_backup_tick()
+                QMessageBox.information(self, tr("backup_auto"), "Расписание сохранено.")
+                self._rebuild_page("backups")
+            else:
+                QMessageBox.warning(self, tr("error"), msg)
+
+        b_save = btn_dark(tr("backup_save_sched"), 32)
+        b_save.clicked.connect(_save_sched)
+        sl.addWidget(b_save)
+        lay.addWidget(sched)
+
         rows = fetch_backups(80)
         if not rows:
             lay.addWidget(lb(tr("backup_empty"), 12))
+            self._backups_table = None
         else:
             table = QTableWidget(len(rows), 7)
             table.setHorizontalHeaderLabels(
@@ -1707,7 +1806,6 @@ class AppShell(QWidget):
             return None
         rows = table.selectionModel().selectedRows()
         if not rows:
-            # fallback: current row
             r = table.currentRow()
             if r < 0:
                 return None
@@ -1731,6 +1829,9 @@ class AppShell(QWidget):
                 (info or {}).get("id"),
                 new_value=info,
             )
+            # обновить last_run только для ручного не обязательно; prune по настройке
+            cfg = get_backup_auto_settings()
+            prune_old_backups(cfg.get("keep_last", 10))
             QMessageBox.information(self, tr("backups"), msg)
             if "backups" in self.pages:
                 self._rebuild_page("backups")
@@ -1771,6 +1872,7 @@ class AppShell(QWidget):
             QMessageBox.information(self, tr("backups"), msg)
         else:
             QMessageBox.warning(self, tr("backups"), msg)
+
 
     def _profile(self):
         p = QWidget(); ui = Ui_ProfilePage(); ui.setupUi(p)
