@@ -7,14 +7,15 @@ import sys
 from datetime import datetime
 from typing import Optional
 
-from PySide6.QtCore import QDate, Qt, QTimer
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QDate, Qt, QTimer, QSettings, QSize
+from PySide6.QtGui import QKeySequence, QShortcut, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDateEdit, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPushButton, QStackedWidget, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget, QSystemTrayIcon, QMenu,
 )
+from pathlib import Path as _Path
 
 from generated.ui_login import Ui_LoginWindow
 from generated.ui_shell import Ui_AppShell
@@ -35,7 +36,7 @@ from db import (
     fetch_med_for_vahrovik, fetch_med_stats, fetch_notifications, fetch_recent_shifts,
     fetch_schedules, fetch_shift_by_id, fetch_shifts_filtered, fetch_tickets,
     fetch_tickets_for_shift, fetch_users, fetch_vahroviki, fetch_vahroviki_filtered,
-    fetch_vahroviki_simple, import_vahroviki_csv, import_vahroviki_rows,
+    fetch_vahroviki_simple, fetch_sync_queue, import_vahroviki_csv, import_vahroviki_rows,
     reset_user_password, resolve_vahrovik_id, restore_vahrovik, set_user_blocked,
     soft_delete_vahrovik, update_shift_status, update_vahrovik, write_audit, app_log,
 )
@@ -46,6 +47,114 @@ from transport_api import (
 from weather_api import (
     clear_weather_cache, format_weather_label, get_weather, is_openweather_enabled,
 )
+
+
+# ---------------------------------------------------------------------------
+# Локализация RU / EN
+# ---------------------------------------------------------------------------
+_LANG = "ru"  # текущий язык интерфейса
+
+_I18N = {
+    "ru": {
+        "app_title": "Вахта Онлайн",
+        "login": "Вход",
+        "logout": "Выход",
+        "dashboard": "Дашборд",
+        "shifts": "Смены",
+        "workers": "Вахтовики",
+        "tickets": "Билеты",
+        "med": "Медосмотры",
+        "schedules": "Графики",
+        "users": "Пользователи",
+        "profile": "Профиль",
+        "notifications": "Уведомления",
+        "sync": "Синхронизация",
+        "report": "Отчёт",
+        "lang": "EN",
+        "search": "Поиск…",
+        "save": "Сохранить",
+        "cancel": "Отмена",
+        "ok": "ОК",
+        "error": "Ошибка",
+        "success": "Успешно",
+        "import": "Импорт",
+        "export": "Экспорт",
+        "clear_cache": "Очистить кеш API",
+        "admin": "Администратор",
+        "user": "Пользователь",
+        "login_hint": "Введите логин и пароль.",
+        "db_error": "Нет подключения к MySQL.",
+        "bad_creds": "Неверный логин или пароль, либо аккаунт заблокирован.",
+        "forgot": "Обратитесь к администратору для сброса пароля.\nАдмин может сбросить пароль в разделе «Пользователи».",
+        "sync_title": "Очередь синхронизации",
+        "sync_empty": "Очередь пуста",
+        "window_restored": "Размер и позиция окна восстановлены",
+    },
+    "en": {
+        "app_title": "Shift Online",
+        "login": "Sign in",
+        "logout": "Log out",
+        "dashboard": "Dashboard",
+        "shifts": "Shifts",
+        "workers": "Workers",
+        "tickets": "Tickets",
+        "med": "Medical checks",
+        "schedules": "Schedules",
+        "users": "Users",
+        "profile": "Profile",
+        "notifications": "Notifications",
+        "sync": "Sync",
+        "report": "Report",
+        "lang": "RU",
+        "search": "Search…",
+        "save": "Save",
+        "cancel": "Cancel",
+        "ok": "OK",
+        "error": "Error",
+        "success": "Success",
+        "import": "Import",
+        "export": "Export",
+        "clear_cache": "Clear API cache",
+        "admin": "Administrator",
+        "user": "User",
+        "login_hint": "Enter login and password.",
+        "db_error": "No MySQL connection.",
+        "bad_creds": "Wrong login or password, or account is blocked.",
+        "forgot": "Contact the administrator to reset the password.\nAdmin can reset it in the Users section.",
+        "sync_title": "Sync queue",
+        "sync_empty": "Queue is empty",
+        "window_restored": "Window size and position restored",
+    },
+}
+
+
+def tr(key: str) -> str:
+    """Перевод ключа на текущий язык."""
+    return _I18N.get(_LANG, _I18N["ru"]).get(key, key)
+
+
+def set_lang(code: str) -> None:
+    global _LANG
+    if code in _I18N:
+        _LANG = code
+
+
+def toggle_lang() -> str:
+    set_lang("en" if _LANG == "ru" else "ru")
+    return _LANG
+
+
+def app_icon_path() -> str:
+    """Путь к иконке приложения (рядом с main.py или в assets/)."""
+    here = _Path(__file__).resolve().parent
+    for p in (
+        here / "assets" / "app_icon.png",
+        here / "app_icon.png",
+        here / "generated" / "app_icon.png",
+    ):
+        if p.is_file():
+            return str(p)
+    return ""
 
 
 def _cls(w, name):
@@ -90,13 +199,15 @@ def hline():
 
 
 def toast(parent, title: str, text: str, ms: int = 3500):
+    """Всплывающее уведомление с автозакрытием (toast-стиль)."""
     box = QMessageBox(parent)
-    box.setWindowTitle(title)
+    box.setWindowTitle(title or tr("success"))
     box.setText(text)
     box.setIcon(QMessageBox.Information)
     box.setStandardButtons(QMessageBox.Ok)
     QTimer.singleShot(ms, box.accept)
     box.show()
+    return box
 
 
 class LoginPage(QWidget):
@@ -152,6 +263,22 @@ class AppShell(QWidget):
         self.ui.setupUi(self)
         self.ui.userLabel.setText(user.full_name)
         self.ui.btnReport.clicked.connect(self.export_report)
+
+        # Кнопка смены языка RU/EN
+        self.btn_lang = QPushButton(tr("lang"))
+        self.btn_lang.setFixedHeight(28)
+        self.btn_lang.setCursor(Qt.PointingHandCursor)
+        self.btn_lang.setToolTip("Switch language / Сменить язык")
+        self.btn_lang.clicked.connect(self._toggle_language)
+        # вставляем рядом с отчётом, если есть layout шапки
+        try:
+            header = self.ui.btnReport.parent().layout()
+            if header is not None:
+                header.addWidget(self.btn_lang)
+            else:
+                self.ui.btnReport.parent().layout()  # no-op
+        except Exception:
+            pass
 
         self.nav = {
             "dashboard": self.ui.btnDashboard,
@@ -216,6 +343,7 @@ class AppShell(QWidget):
         self.pages["notifications"] = self._notif()
         self.pages["schedules"] = self._sched()
         self.pages["profile"] = self._profile()
+        self.pages["sync"] = self._page_sync()
         if self.user.is_admin:
             self.pages["users"] = self._users_page()
             btn_users = QPushButton("Пользователи")
@@ -224,6 +352,15 @@ class AppShell(QWidget):
             self.nav["users"] = btn_users
             lay = self.ui.sideLayout
             lay.insertWidget(lay.count() - 1, btn_users)
+        # кнопка синхронизации в сайдбаре
+        btn_sync = QPushButton(tr("sync"))
+        btn_sync.setCursor(Qt.PointingHandCursor)
+        btn_sync.clicked.connect(lambda: self.go("sync"))
+        try:
+            self.ui.sideLayout.insertWidget(self.ui.sideLayout.count() - 1, btn_sync)
+        except Exception:
+            pass
+        self.nav["sync"] = btn_sync
         for w in self.pages.values():
             self.ui.stack.addWidget(w)
 
@@ -232,19 +369,20 @@ class AppShell(QWidget):
             return
         if not self.user.is_admin and name in self.ADMIN_ONLY:
             return
+        self._current_page = name
         self.ui.stack.setCurrentWidget(self.pages[name])
         if self.user.is_admin:
             titles = {
                 "dashboard": "Дашборд", "shifts": "Смены", "shift_detail": "Детали смены",
                 "workers": "Вахтовики", "tickets": "Билеты", "med": "Медосмотры",
                 "notifications": "Уведомления", "schedules": "Графики",
-                "profile": "Профиль", "users": "Пользователи",
+                "profile": "Профиль", "users": "Пользователи", "sync": "Синхронизация",
             }
         else:
             titles = {
                 "dashboard": "Мой кабинет", "shifts": "Мои смены", "shift_detail": "Моя смена",
                 "workers": "Вахтовики", "tickets": "Мои билеты", "med": "Мой медосмотр",
-                "notifications": "Уведомления", "schedules": "Графики", "profile": "Профиль",
+                "notifications": "Уведомления", "schedules": "Графики", "profile": "Профиль", "sync": "Синхронизация",
             }
         self.ui.pageTitle.setText(titles.get(name, name))
         nk = "shifts" if name == "shift_detail" else name
@@ -252,6 +390,69 @@ class AppShell(QWidget):
             b.setProperty("active", "true" if k == nk else "false")
             b.style().unpolish(b)
             b.style().polish(b)
+
+
+    def _toggle_language(self):
+        """Переключение RU ↔ EN."""
+        code = toggle_lang()
+        try:
+            QSettings("VahtaOnline", "Desktop").setValue("lang", code)
+        except Exception:
+            pass
+        if hasattr(self, "btn_lang"):
+            self.btn_lang.setText(tr("lang"))
+        win = self.window()
+        if win is not None:
+            role = tr("admin") if self.user.is_admin else tr("user")
+            win.setWindowTitle(f"{tr('app_title')} — {self.user.full_name} ({role})")
+        label_map = {
+            "dashboard": "dashboard", "shifts": "shifts", "workers": "workers",
+            "tickets": "tickets", "med": "med", "schedules": "schedules",
+            "users": "users", "profile": "profile", "notifications": "notifications",
+            "sync": "sync",
+        }
+        for key, btn in getattr(self, "nav", {}).items():
+            if key in label_map and hasattr(btn, "setText"):
+                try:
+                    btn.setText(tr(label_map[key]))
+                except Exception:
+                    pass
+        if hasattr(self.ui, "btnReport"):
+            try:
+                self.ui.btnReport.setText(tr("report"))
+            except Exception:
+                pass
+        toast(self, tr("success"), f"Language: {code.upper()}", 2000)
+        try:
+            self._rebuild_page(getattr(self, "_current_page", "dashboard"))
+        except Exception:
+            pass
+
+    def _page_sync(self):
+        """Очередь синхронизации (REC 1.9)."""
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.addWidget(lb(tr("sync_title"), 15, True))
+        rows = fetch_sync_queue(80)
+        if not rows:
+            lay.addWidget(lb(tr("sync_empty"), 12))
+        else:
+            table = QTableWidget(len(rows), 6)
+            table.setHorizontalHeaderLabels(["ID", "Entity", "Op", "Status", "Created", "Synced"])
+            table.horizontalHeader().setStretchLastSection(True)
+            for i, r in enumerate(rows):
+                table.setItem(i, 0, QTableWidgetItem(str(r["id"])))
+                table.setItem(i, 1, QTableWidgetItem(str(r.get("entity") or "")))
+                table.setItem(i, 2, QTableWidgetItem(str(r.get("operation") or "")))
+                table.setItem(i, 3, QTableWidgetItem(str(r.get("status") or "")))
+                table.setItem(i, 4, QTableWidgetItem(str(r.get("created") or "")))
+                table.setItem(i, 5, QTableWidgetItem(str(r.get("synced") or "")))
+            lay.addWidget(table)
+        btn = btn_dark("Обновить / Refresh", 32)
+        btn.clicked.connect(lambda: self._rebuild_page("sync"))
+        lay.addWidget(btn)
+        lay.addStretch(1)
+        return page
 
     def export_report(self):
         stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
@@ -444,6 +645,7 @@ class AppShell(QWidget):
             "dashboard": self._dash, "shifts": self._shifts, "workers": self._workers,
             "tickets": self._tickets, "med": self._med, "notifications": self._notif,
             "schedules": self._sched, "profile": self._profile, "users": self._users_page,
+            "sync": self._page_sync,
         }
         if name not in builders:
             return
@@ -1433,10 +1635,11 @@ class AppShell(QWidget):
         return p
 
 
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Вахта Онлайн")
+        self.setWindowTitle(tr("app_title"))
         self.setMinimumSize(1024, 768)
         self.resize(1100, 800)
         self.current_user = None
@@ -1446,6 +1649,26 @@ class MainWindow(QMainWindow):
         self.shell = None
         self.stack.addWidget(self.login)
 
+        # Иконка приложения
+        icon_path = app_icon_path()
+        if icon_path:
+            icon = QIcon(icon_path)
+            self.setWindowIcon(icon)
+            QApplication.instance().setWindowIcon(icon)
+
+        # Восстановление размера/позиции окна
+        self._settings = QSettings("VahtaOnline", "Desktop")
+        geo = self._settings.value("geometry")
+        if geo is not None:
+            self.restoreGeometry(geo)
+
+    def closeEvent(self, event):
+        try:
+            self._settings.setValue("geometry", self.saveGeometry())
+        except Exception:
+            pass
+        super().closeEvent(event)
+
     def _enter(self, user: AuthUser):
         self.current_user = user
         if self.shell:
@@ -1454,14 +1677,14 @@ class MainWindow(QMainWindow):
         self.shell = AppShell(self._logout, user)
         self.stack.addWidget(self.shell)
         self.stack.setCurrentWidget(self.shell)
-        role = "Администратор" if user.is_admin else "Пользователь"
-        self.setWindowTitle(f"Вахта Онлайн — {user.full_name} ({role})")
+        role = tr("admin") if user.is_admin else tr("user")
+        self.setWindowTitle(f"{tr('app_title')} — {user.full_name} ({role})")
 
     def _logout(self):
         if self.current_user:
             write_audit(self.current_user.id, "logout", "users", self.current_user.id)
         self.current_user = None
-        self.setWindowTitle("Вахта Онлайн")
+        self.setWindowTitle(tr("app_title"))
         self.stack.setCurrentWidget(self.login)
         if self.shell:
             self.stack.removeWidget(self.shell)
@@ -1471,9 +1694,24 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    import os
     app = QApplication(sys.argv)
+    app.setApplicationName("Vahta Online")
+    app.setOrganizationName("VahtaOnline")
     app.setStyle("Fusion")
     app.setAttribute(Qt.AA_UseStyleSheetPropagationInWidgetStyles, True)
+
+    # Иконка на уровне приложения (док / панель задач)
+    icon_path = app_icon_path()
+    if icon_path:
+        app.setWindowIcon(QIcon(icon_path))
+
+    # Язык из настроек
+    settings = QSettings("VahtaOnline", "Desktop")
+    lang = settings.value("lang", "ru")
+    if lang in ("ru", "en"):
+        set_lang(lang)
+
     win = MainWindow()
     win.show()
     sys.exit(app.exec())
