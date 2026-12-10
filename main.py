@@ -1550,34 +1550,158 @@ class AppShell(QWidget):
         ll.addStretch(); lay.addWidget(lst, 1)
         return p
 
-    def _sched(self):
-        p = QWidget(); ui = Ui_SchedulesPage(); ui.setupUi(p)
-        while p.layout().count():
-            item = p.layout().takeAt(0)
-            if item.widget(): item.widget().deleteLater()
-        old = p.layout(); QWidget().setLayout(old)
-        lay = QHBoxLayout(p); lay.setContentsMargins(14, 12, 14, 12); lay.setSpacing(10)
-        left = card(); ll = QVBoxLayout(left); ll.setContentsMargins(10, 10, 10, 10); ll.setSpacing(5)
+        def _sched(self):
+        p = QWidget()
+        lay = QHBoxLayout(p)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(10)
+
+        # ----- левая колонка: шаблоны -----
+        left = card()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(10, 10, 10, 10)
+        ll.setSpacing(5)
         ll.addWidget(lb("Шаблоны", 14, True))
-        for s in fetch_schedules():
-            box = QFrame(); _cls(box, "boxSoft"); bl = QVBoxLayout(box); bl.setContentsMargins(8, 6, 8, 6)
-            bl.addWidget(lb(s["name"], 13, True)); bl.addWidget(lb(s["desc"], 11)); ll.addWidget(box)
+
+        schedules = fetch_schedules()
+        self._sched_selected = schedules[0] if schedules else None
+        self._sched_btns = []
+
+        def select_sched(s, btn):
+            self._sched_selected = s
+            for b in self._sched_btns:
+                _cls(b, "boxSoft")
+            _cls(btn, "boxSoftActive")
+            rebuild_calendar()
+
+        for s in schedules:
+            box = QFrame()
+            _cls(box, "boxSoft")
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(8, 6, 8, 6)
+            bl.addWidget(lb(s["name"], 13, True))
+            bl.addWidget(lb(s["desc"], 11))
+            box.mousePressEvent = lambda e, sch=s, b=box: select_sched(sch, b)
+            ll.addWidget(box)
+            self._sched_btns.append(box)
+
+        if self._sched_btns:
+            _cls(self._sched_btns[0], "boxSoftActive")
+
         if self.user.is_admin:
-            b_new = btn_dark("+ Новый", 32); b_new.clicked.connect(self._dlg_add_schedule); ll.addWidget(b_new)
-        ll.addStretch(); lay.addWidget(left, 2)
-        right = card(); rl = QVBoxLayout(right); rl.setContentsMargins(10, 10, 10, 10); rl.setSpacing(5)
-        rl.addWidget(lb("Создать график", 14, True))
+            b_new = btn_dark("+ Новый", 32)
+            b_new.clicked.connect(self._dlg_add_schedule)
+            ll.addWidget(b_new)
+        ll.addStretch()
+        lay.addWidget(left, 2)
+
+        # ----- правая колонка: календарь -----
+        right = card()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(10, 10, 10, 10)
+        rl.setSpacing(6)
+        rl.addWidget(lb("Календарь графика", 14, True))
+
+        head = QHBoxLayout()
+        head.addWidget(lb("Начало цикла:", 12))
+        d_start = QDateEdit(QDate.currentDate())
+        d_start.setCalendarPopup(True)
+        d_start.setDisplayFormat("dd.MM.yyyy")
+        d_start.setFixedWidth(130)
+        head.addWidget(d_start)
+        head.addStretch()
         if self.user.is_admin:
-            b_save = btn_dark("Создать график…", 32); b_save.clicked.connect(self._dlg_add_schedule); rl.addWidget(b_save)
-        else:
-            rl.addWidget(lb("Только просмотр", 11))
-        rl.addSpacing(8); rl.addWidget(lb("Календарь", 13, True))
-        cal = QHBoxLayout()
-        for d in ["1", "2", "3", "4", "5"]:
-            cell = QLabel(d); cell.setFixedSize(36, 30); cell.setAlignment(Qt.AlignCenter); _cls(cell, "chip")
-            cal.addWidget(cell)
-        cal.addStretch(); rl.addLayout(cal)
-        rl.addWidget(lb("■ Вахта  □ Отдых  ░ Нет", 11)); rl.addStretch(); lay.addWidget(right, 3)
+            b_save = btn_dark("Создать шаблон…", 28)
+            b_save.clicked.connect(self._dlg_add_schedule)
+            head.addWidget(b_save)
+        rl.addLayout(head)
+
+        # легенда
+        leg = QHBoxLayout()
+        for text, color in [("Вахта", "#2E7D32"), ("Отдых", "#90A4AE"), ("—", "#E0E0E0")]:
+            c = QLabel("  ")
+            c.setFixedSize(14, 14)
+            c.setStyleSheet(f"background:{color}; border-radius:2px;")
+            leg.addWidget(c)
+            leg.addWidget(lb(text, 11))
+            leg.addSpacing(8)
+        leg.addStretch()
+        rl.addLayout(leg)
+
+        # контейнер сетки
+        grid_host = QWidget()
+        grid_lay = QVBoxLayout(grid_host)
+        grid_lay.setContentsMargins(0, 4, 0, 0)
+        grid_lay.setSpacing(2)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(grid_host)
+        rl.addWidget(scroll, 1)
+
+        def rebuild_calendar():
+            # очистка
+            while grid_lay.count():
+                item = grid_lay.takeAt(0)
+                if item.widget():
+                    item.widget().deleteLater()
+                elif item.layout():
+                    while item.layout().count():
+                        it = item.layout().takeAt(0)
+                        if it.widget():
+                            it.widget().deleteLater()
+
+            s = self._sched_selected
+            if not s:
+                grid_lay.addWidget(lb("Нет шаблонов", 12))
+                return
+
+            days_on = int(s["days_on"])
+            days_off = int(s["days_off"])
+            cycle = days_on + days_off
+            start = d_start.date()
+
+            # 60 дней вперёд
+            row = QHBoxLayout()
+            row.setSpacing(3)
+            for i in range(60):
+                day = start.addDays(i)
+                pos = i % cycle
+                is_work = pos < days_on
+                cell = QLabel(str(day.day()))
+                cell.setFixedSize(34, 34)
+                cell.setAlignment(Qt.AlignCenter)
+                if is_work:
+                    cell.setStyleSheet(
+                        "background:#2E7D32; color:white; border-radius:4px; font-size:11px;"
+                    )
+                    cell.setToolTip(f"{day.toString('dd.MM.yyyy')} — вахта")
+                else:
+                    cell.setStyleSheet(
+                        "background:#ECEFF1; color:#546E7A; border-radius:4px; font-size:11px;"
+                    )
+                    cell.setToolTip(f"{day.toString('dd.MM.yyyy')} — отдых")
+                row.addWidget(cell)
+                # перевод строки каждые 10 дней
+                if (i + 1) % 10 == 0:
+                    row.addStretch()
+                    grid_lay.addLayout(row)
+                    row = QHBoxLayout()
+                    row.setSpacing(3)
+            if row.count():
+                row.addStretch()
+                grid_lay.addLayout(row)
+
+            info = lb(
+                f"Шаблон «{s['name']}»: {days_on} дн. вахта → {days_off} дн. отдых (цикл {cycle} дн.)",
+                11,
+            )
+            grid_lay.addWidget(info)
+            grid_lay.addStretch()
+
+        d_start.dateChanged.connect(lambda *_: rebuild_calendar())
+        rebuild_calendar()
+        lay.addWidget(right, 5)
         return p
 
     def _export_audit_csv(self):
