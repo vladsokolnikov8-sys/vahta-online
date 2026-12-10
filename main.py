@@ -1550,7 +1550,7 @@ class AppShell(QWidget):
         ll.addStretch(); lay.addWidget(lst, 1)
         return p
 
-        def _sched(self):
+    def _sched(self):
         p = QWidget()
         lay = QHBoxLayout(p)
         lay.setContentsMargins(14, 12, 14, 12)
